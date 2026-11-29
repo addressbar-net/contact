@@ -578,7 +578,7 @@ if [ "$UPDATE_ALL" = true ]; then
             }
 
             // Purge CLI tools, installers, and exposed databases from webroot
-            $purgeFiles = ["set_client_admin.php", "update_client_name.php", "update_password.php", "set_password.php", "set_user_password.php", "create_user.php", "contact_list.php", "contact_update_all.php", "merge_databases.php", "install.sh", "schema.sql", "INSTALL.md", "README.md", "contact.sqlite"];
+            $purgeFiles = ["set_client_admin.php", "update_client_name.php", "update_password.php", "set_password.php", "set_user_password.php", "create_user.php", "archive_month.php", "contact_list.php", "contact_update_all.php", "merge_databases.php", "install.sh", "schema.sql", "INSTALL.md", "README.md", "contact.sqlite"];
             foreach ($purgeFiles as $pf) {
                 $tgt = $webroot . "/" . $pf;
                 if (file_exists($tgt)) {
@@ -697,14 +697,14 @@ if [ "$UPDATE_ALL" = true ]; then
     mkdir -p "$BIN_DIR"
 
     if [ -w "$BIN_DIR" ] || [ "$IS_ROOT" = true ]; then
-        for util in set_client_admin update_client_name update_password set_user_password create_user set_password contact_list contact_update_all merge_databases wipe_database remove_client; do
+        for util in set_client_admin update_client_name update_password set_user_password create_user set_password archive_month contact_list contact_update_all merge_databases wipe_database remove_client; do
             if [ -f "${APP_SRC}/${util}.php" ]; then
                 cp -p "${APP_SRC}/${util}.php" "${BIN_DIR}/${util}"
                 chmod 755 "${BIN_DIR}/${util}"
                 ln -sf "${BIN_DIR}/${util}" "${BIN_DIR}/${util}.php" 2>/dev/null || true
             fi
         done
-        echo "✓ Updated CLI binaries in ${BIN_DIR}: set_client_admin, update_client_name, contact_update_all, contact_list, merge_databases, wipe_database, update_password, set_user_password, create_user, set_password, remove_client"
+        echo "✓ Updated CLI binaries in ${BIN_DIR}: set_client_admin, update_client_name, contact_update_all, contact_list, merge_databases, wipe_database, update_password, set_user_password, create_user, set_password, archive_month, remove_client"
     fi
 
     # Snapshot /tmp/html into /var/www/html/server_1.tar if server package is installed
@@ -1244,6 +1244,7 @@ rm -f "${WEBROOT}/set_client_admin.php" \
       "${WEBROOT}/set_password.php" \
       "${WEBROOT}/set_user_password.php" \
       "${WEBROOT}/create_user.php" \
+      "${WEBROOT}/archive_month.php" \
       "${WEBROOT}/install.sh" \
       "${WEBROOT}/schema.sql" \
       "${WEBROOT}/INSTALL.md" \
@@ -1525,7 +1526,7 @@ EOF
     chmod 644 "$REG_FILE" 2>/dev/null || true
 
     # Install CLI PHP utilities directly into BIN_DIR
-    for util in set_client_admin update_client_name update_password set_user_password create_user set_password contact_list contact_update_all merge_databases wipe_database remove_client; do
+    for util in set_client_admin update_client_name update_password set_user_password create_user set_password archive_month contact_list contact_update_all merge_databases wipe_database remove_client; do
         if [ -f "${APP_SRC}/${util}.php" ]; then
             cp -p "${APP_SRC}/${util}.php" "${BIN_DIR}/${util}"
             chmod 755 "${BIN_DIR}/${util}"
@@ -1534,8 +1535,21 @@ EOF
         fi
     done
 
-    echo "✓ Installed CLI binaries to ${BIN_DIR}: set_client_admin, update_client_name, update_password, set_user_password, create_user, set_password, contact_list, contact_update_all, merge_databases, wipe_database, remove_client"
+    echo "✓ Installed CLI binaries to ${BIN_DIR}: set_client_admin, update_client_name, update_password, set_user_password, create_user, set_password, archive_month, contact_list, contact_update_all, merge_databases, wipe_database, remove_client"
     echo "✓ Registered installation details in ${REG_FILE}"
+
+    # Schedule automatic monthly read-only SQLite archiving (1st of each month at 02:00)
+    if command -v crontab >/dev/null 2>&1 && [ -x "${BIN_DIR}/archive_month" ]; then
+        CRON_ARCHIVE_CMD="0 2 1 * * ${BIN_DIR}/archive_month -D \"${DOMAIN}\" --auto-previous >/dev/null 2>&1"
+        EXISTING_CRON=$(crontab -l 2>/dev/null || true)
+        if ! echo "$EXISTING_CRON" | grep -Fq "archive_month"; then
+            (echo "$EXISTING_CRON"; echo "$CRON_ARCHIVE_CMD") | grep -v '^[[:space:]]*$' | crontab - 2>/dev/null && \
+                echo "✓ Scheduled monthly archive cronjob: 0 2 1 * * ${BIN_DIR}/archive_month -D \"${DOMAIN}\" --auto-previous" || \
+                echo "⚠ Warning: Unable to write crontab automatically; add manually: ${CRON_ARCHIVE_CMD}"
+        else
+            echo "✓ Monthly archive cronjob already present in crontab"
+        fi
+    fi
 fi
 
 # Snapshot /tmp/html into /var/www/html/server_1.tar if server package is installed

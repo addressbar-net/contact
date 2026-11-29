@@ -298,33 +298,17 @@ function get_db() {
 				$pdo->exec("UPDATE incoming_messages SET revealed_at = received_at WHERE shared_with_group = 1 AND (revealed_at IS NULL OR revealed_at = '')");
 			}
 
-			$arch_cols_info = $pdo->query("PRAGMA table_info(message_archives)")->fetchAll(PDO::FETCH_ASSOC) ?: [];
-			$arch_col_names = array_column($arch_cols_info, 'name');
-			$arch_pk_cols = [];
-			foreach ($arch_cols_info as $col) {
-				if (!empty($col['pk'])) $arch_pk_cols[] = $col['name'];
-			}
-			if (!in_array("tab_type", $arch_pk_cols)) {
-				$sel_tab_type = in_array("tab_type", $arch_col_names) ? "COALESCE(tab_type, 'client')" : "'client'";
-				$sel_arch_page = in_array("archive_page", $arch_col_names) ? "COALESCE(archive_page, 1)" : "1";
-
-				$pdo->exec("
-					CREATE TABLE IF NOT EXISTS message_archives_new (
-						message_id INTEGER NOT NULL,
-						domain TEXT NOT NULL,
-						tab_type TEXT NOT NULL DEFAULT 'client',
-						archive_page INTEGER NOT NULL DEFAULT 1,
-						archived_at TEXT DEFAULT (datetime('now')),
-						PRIMARY KEY (message_id, domain, tab_type)
-					);
-					INSERT OR IGNORE INTO message_archives_new (message_id, domain, tab_type, archive_page, archived_at)
-					SELECT message_id, domain, {$sel_tab_type}, {$sel_arch_page}, archived_at FROM message_archives;
-					DROP TABLE message_archives;
-					ALTER TABLE message_archives_new RENAME TO message_archives;
-					CREATE INDEX IF NOT EXISTS idx_msg_archive_dom ON message_archives(domain, archived_at);
-					CREATE INDEX IF NOT EXISTS idx_msg_archive_tab_page ON message_archives(domain, tab_type, archive_page);
-				");
-			}
+			$pdo->exec("CREATE TABLE IF NOT EXISTS archive_databases (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				domain TEXT NOT NULL,
+				archive_month TEXT NOT NULL,
+				filename TEXT NOT NULL,
+				file_path TEXT NOT NULL,
+				message_count INTEGER DEFAULT 0,
+				created_at TEXT DEFAULT (datetime('now')),
+				UNIQUE(domain, archive_month)
+			)");
+			$pdo->exec("CREATE INDEX IF NOT EXISTS idx_archive_dbs_dom_month ON archive_databases(domain, archive_month DESC)");
 
 			$pdo->exec("CREATE TABLE IF NOT EXISTS message_rollups (
 				message_id INTEGER NOT NULL,
@@ -1117,19 +1101,16 @@ function dispatch_inter_site_mail($destination_url, $payload) {
 		$json = json_decode($raw_response, true);
 	}
 
-	// If 404 and no explicit custom subpath was requested, attempt fallback sequence: /hotletter/ -> /contact/ -> root /
+	// If 404, only probe hotletter/index.php within the target directory (never /contact/ or root /)
 	if ($status_code === 404) {
-		$parsed_p = parse_url($destination_url, PHP_URL_PATH) ?: '';
-		$parsed_scheme = parse_url($destination_url, PHP_URL_SCHEME) ?: 'https';
-		$parsed_host = parse_url($destination_url, PHP_URL_HOST) ?: '';
-		$parsed_port = parse_url($destination_url, PHP_URL_PORT);
-		$host_base = $parsed_scheme . '://' . $parsed_host . ($parsed_port ? ':' . $parsed_port : '');
-
-		$fallback_candidates = [
-			$host_base . '/hotletter/',
-			$host_base . '/contact/',
-			$host_base . '/'
-		];
+		$trimmed_dest = rtrim($destination_url, '/');
+		if (preg_match('#/hotletter/index\.php$#i', $trimmed_dest)) {
+			$fallback_candidates = [];
+		} elseif (preg_match('#/hotletter$#i', $trimmed_dest)) {
+			$fallback_candidates = [$trimmed_dest . '/index.php'];
+		} else {
+			$fallback_candidates = [$trimmed_dest . '/hotletter/index.php'];
+		}
 
 		foreach ($fallback_candidates as $alt_url) {
 			if (rtrim($alt_url, '/') === rtrim($destination_url, '/')) continue;
@@ -2527,6 +2508,30 @@ if (is_logged_in() && $_SERVER['REQUEST_METHOD'] === 'POST') {
 		exit;
 	}
 
+	// Archive an entire month (YYYY-MM) to a separate read-only SQLite database
+	if ($action === 'archive_month_sqlite') {
+		$cur_dom = get_current_domain();
+		$pdo = get_db();
+		$target_ym = trim($_POST['archive_month'] ?? '');
+		$prune_active = !empty($_POST['prune_active']);
+		if ($pdo && function_exists('archive_month_to_sqlite')) {
+			$arch_res = archive_month_to_sqlite($pdo, $cur_dom, $target_ym, $prune_active);
+			if (!empty($arch_res['success'])) {
+				$_SESSION['mail_feedback'] = [
+					'success' => true,
+					'message' => "Archived {$arch_res['message_count']} letter(s) for {$arch_res['archive_month']} into read-only SQLite database ({$arch_res['filename']})."
+				];
+			} else {
+				$_SESSION['mail_feedback'] = [
+					'success' => false,
+					'error'   => $arch_res['error'] ?? 'Failed to archive month.'
+				];
+			}
+		}
+		header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?tab=archive' . ($target_ym ? '&month=' . urlencode($target_ym) : ''));
+		exit;
+	}
+
 	// Unarchive / Restore All Messages in Current Archive View back to Inbox
 	if ($action === 'unarchive_all_messages') {
 		$cur_dom = get_current_domain();
@@ -3639,10 +3644,8 @@ if (is_logged_in() && $pdo) {
 		$unread_count = function_exists('count_unread_messages_for_domain') ? count_unread_messages_for_domain($pdo, $current_domain, $curr_folder) : min(20, $client_unread + $revealed_unread + $group_unread);
 		$hidden_message_ids = function_exists('get_hidden_message_ids_for_domain') ? get_hidden_message_ids_for_domain($pdo, $current_domain) : [];
 
-		$client_arch_pages = function_exists('get_archive_pages_for_tab') ? get_archive_pages_for_tab($pdo, $current_domain, 'client') : [];
-		$revealed_arch_pages = function_exists('get_archive_pages_for_tab') ? get_archive_pages_for_tab($pdo, $current_domain, 'revealed') : [];
-		$group_arch_pages = function_exists('get_archive_pages_for_tab') ? get_archive_pages_for_tab($pdo, $current_domain, 'group') : [];
-		$total_arch_pages = count($client_arch_pages) + count($revealed_arch_pages) + count($group_arch_pages);
+		$available_archives = function_exists('get_available_archive_databases') ? get_available_archive_databases($pdo, $current_domain) : [];
+		$total_arch_months = count($available_archives);
 		$archived_total_count = function_exists('count_archived_messages_for_domain') ? count_archived_messages_for_domain($pdo, $current_domain) : 0;
 
 		purge_expired_login_attempts();
@@ -5806,391 +5809,6 @@ function printArchivePage() {
 	window.print();
 }
 
-// --------------------------------------------------------------
-// Export Archive Page As PNG (144 DPI Side-by-Side Pages)
-// Box 1: Subject on left, Date & Badges on right
-// Box 2: To on left, From on far right
-// If a letter is omitted, an empty bordered box is used without subject
-// --------------------------------------------------------------
-function exportArchivePageAsPng(pageNumber, tabType, event) {
-	var btn = event ? (event.target.closest("button") || event.target) : null;
-	var origBtnText = btn ? btn.innerText : "";
-	if (btn) {
-		btn.innerText = "[ ⏳ Generating Side-by-Side PNG... ]";
-	}
-
-	setTimeout(function() {
-		try {
-			var cards = document.querySelectorAll(".upload-body .message-card-container");
-			var truncateUnknownLong = !!(document.getElementById("chk-truncate-unknown-long") && document.getElementById("chk-truncate-unknown-long").checked);
-
-			// Standard US Letter dimensions at 144 DPI (1 pt = 2 px)
-			var pageWidth = 1224;  // 612 pt
-			var pageHeight = 1584; // 792 pt
-			var marginX = 144;     // 72 pt (1 in)
-			var marginY = 144;     // 72 pt (1 in)
-			var boxWidth = 936;    // 468 pt
-			var boxHeight = 1296;  // 648 pt
-			var innerPadX = 24;
-			var innerPadY = 24;
-			var maxBodyWidth = boxWidth - (innerPadX * 2); // 888 px
-
-			var monoFont = "24px \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"; // 12pt
-			var linkMonoFont = "bold 24px \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace";
-			var sansFont = "20px -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif";
-			var titleFont = "bold 26px -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif";
-			var smallFont = "18px -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif";
-			var bodyLineHeight = 36; // 18pt leading (1.5x leading for 12pt font)
-
-			var canvas = document.createElement("canvas");
-			var ctx = canvas.getContext("2d");
-
-			var totalCards = cards.length;
-			if (totalCards === 0) {
-				alert("No letters on this archive page to export.");
-				if (btn) btn.innerText = origBtnText;
-				return;
-			}
-
-			canvas.width = totalCards * pageWidth;
-			canvas.height = pageHeight;
-
-			// Background fill across full canvas
-			ctx.fillStyle = "#11100f";
-			ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-			for (var c = 0; c < totalCards; c++) {
-				var card = cards[c];
-				var slotX = c * pageWidth;
-
-				// Slot Page Background (Full document size with 1-inch margins included)
-				ctx.fillStyle = "#11100f";
-				ctx.fillRect(slotX, 0, pageWidth, pageHeight);
-
-				// Outer Border Outside of the Text Area
-				ctx.strokeStyle = "#7d6945";
-				ctx.lineWidth = 2;
-				ctx.strokeRect(slotX + marginX, marginY, boxWidth, boxHeight);
-
-				// Check whether this letter is omitted (unselected or external long)
-				var isExcluded = card.classList.contains("card-excluded-from-export");
-				var isExternal = card.getAttribute("data-is-external") === "1";
-				var isLong = card.getAttribute("data-is-long") === "1";
-				var isExternalLong = (truncateUnknownLong && isExternal && isLong);
-				var isOmitted = isExcluded || isExternalLong;
-
-				var cardId = card.getAttribute("data-msg-id") || (c + 1);
-
-				if (isOmitted) {
-					// OMITTED LETTER: Render an empty box where text could go without subject!
-					ctx.fillStyle = "#1c1a17";
-					ctx.fillRect(slotX + marginX + 2, marginY + 2, boxWidth - 4, boxHeight - 4);
-
-					if (totalCards > 1) {
-						var footY = marginY + boxHeight - 44;
-						ctx.fillStyle = "#161412";
-						ctx.fillRect(slotX + marginX + 2, footY, boxWidth - 4, 42);
-
-						ctx.strokeStyle = "#3d3429";
-						ctx.lineWidth = 1;
-						ctx.beginPath();
-						ctx.moveTo(slotX + marginX, footY);
-						ctx.lineTo(slotX + marginX + boxWidth, footY);
-						ctx.stroke();
-
-						ctx.font = smallFont;
-						ctx.fillStyle = "#665d50";
-						ctx.textBaseline = "middle";
-						var omittedPageTag = "Page " + pageNumber + " • Slot " + (c + 1) + " of " + totalCards;
-						var omittedPageW = ctx.measureText(omittedPageTag).width;
-						var omittedPageX = slotX + marginX + (boxWidth - omittedPageW) / 2;
-						ctx.fillText(omittedPageTag, omittedPageX, footY + 22);
-					}
-				} else {
-					// INCLUDED LETTER: Render full 12pt text and header
-					ctx.fillStyle = "#22201d";
-					ctx.fillRect(slotX + marginX + 2, marginY + 2, boxWidth - 4, boxHeight - 4);
-
-					var subjectEl = card.querySelector(".message-subject-text");
-					var subject = subjectEl ? subjectEl.textContent.trim() : "(No Subject)";
-
-					var toEl = card.querySelector(".message-to-text span") || card.querySelector(".message-to-text");
-					var toText = toEl ? toEl.textContent.replace(/^To:\s*/i, "").trim() : "Local Host";
-
-					var fromEl = card.querySelector(".message-from-text span") || card.querySelector(".message-from-text");
-					var fromText = fromEl ? fromEl.textContent.replace(/^From:\s*/i, "").trim() : "External Host";
-
-					var dateEl = card.querySelector(".message-date-text");
-					var dateStr = dateEl ? dateEl.textContent.trim() : "";
-
-// Badges removed from printout
-
-					var sharedBannerEl = card.querySelector(".message-shared-banner");
-					var sharedBanner = sharedBannerEl ? sharedBannerEl.textContent.trim() : "";
-
-					var bodyEl = card.querySelector(".message-body-content");
-
-					// Box 1 (Full Subject) wrapping and sizing:
-					// The subject takes up the full width it would normally use until it is written.
-					var fullLineMaxW = boxWidth - (innerPadX * 2);
-					var subjectLines = wrapSubjectLines(ctx, subject, fullLineMaxW, fullLineMaxW, titleFont);
-
-					// The date can be included after that, aligned to the far right.
-					// If there isn't enough room on the last subject line, include it on the next line.
-					var dateOnNextLine = false;
-					var dateLineIndex = -1;
-					if (dateStr) {
-						ctx.font = smallFont;
-						var dateW = ctx.measureText(dateStr).width;
-						var lastSubjLine = subjectLines[subjectLines.length - 1] || "";
-						ctx.font = titleFont;
-						var lastLineW = ctx.measureText(lastSubjLine).width;
-
-						if (lastLineW + 24 + dateW <= fullLineMaxW) {
-							dateLineIndex = subjectLines.length - 1;
-							dateOnNextLine = false;
-						} else {
-							dateLineIndex = subjectLines.length;
-							dateOnNextLine = true;
-						}
-					}
-
-					var totalBox1Lines = subjectLines.length + (dateOnNextLine ? 1 : 0);
-					var box1Height = Math.max(50, 50 + (totalBox1Lines - 1) * 32);
-
-					// ----------------------------------------------------
-					// BOX 1 (First Box Down): Full Subject, Date
-					// ----------------------------------------------------
-					var curY = marginY + 2;
-					ctx.fillStyle = "#1c1a17";
-					ctx.fillRect(slotX + marginX + 2, curY, boxWidth - 4, box1Height);
-
-					ctx.font = titleFont;
-					ctx.fillStyle = "#fef6e4";
-					ctx.textBaseline = "middle";
-					for (var sli = 0; sli < subjectLines.length; sli++) {
-						var lineY = curY + 25 + (sli * 32);
-						ctx.fillText(subjectLines[sli], slotX + marginX + innerPadX, lineY);
-					}
-
-					// Date on far right (on same line if room, or next line if not)
-					if (dateStr && dateLineIndex >= 0) {
-						ctx.font = smallFont;
-						ctx.fillStyle = "#998e7d";
-						ctx.textBaseline = "middle";
-						var dateW = ctx.measureText(dateStr).width;
-						var dateX = slotX + marginX + boxWidth - innerPadX - dateW;
-						var dateY = curY + 25 + (dateLineIndex * 32);
-						ctx.fillText(dateStr, dateX, dateY);
-					}
-
-					curY += box1Height;
-					ctx.strokeStyle = "#543d2b";
-					ctx.lineWidth = 1;
-					ctx.beginPath();
-					ctx.moveTo(slotX + marginX, curY);
-					ctx.lineTo(slotX + marginX + boxWidth, curY);
-					ctx.stroke();
-
-					// ----------------------------------------------------
-					// BOX 2 (Second Box Down): To on left, From on far right
-					// ----------------------------------------------------
-					ctx.fillStyle = "#1c1a17";
-					ctx.fillRect(slotX + marginX + 2, curY, boxWidth - 4, 44);
-
-					ctx.font = "bold 20px -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif";
-					ctx.fillStyle = "#ffb347";
-					ctx.textBaseline = "middle";
-
-					// To (Left)
-					var toLabel = "To: " + toText;
-					ctx.fillText(toLabel, slotX + marginX + innerPadX, curY + 22);
-
-					// From (Far Right)
-					var fromLabel = "From: " + fromText;
-					var fromW = ctx.measureText(fromLabel).width;
-					ctx.fillText(fromLabel, slotX + marginX + boxWidth - innerPadX - fromW, curY + 22);
-
-					curY += 44;
-					ctx.strokeStyle = "#543d2b";
-					ctx.lineWidth = 1;
-					ctx.beginPath();
-					ctx.moveTo(slotX + marginX, curY);
-					ctx.lineTo(slotX + marginX + boxWidth, curY);
-					ctx.stroke();
-
-					if (sharedBanner) {
-						ctx.fillStyle = "#1c1a17";
-						ctx.fillRect(slotX + marginX + 2, curY, boxWidth - 4, 38);
-						ctx.font = smallFont;
-						ctx.fillStyle = "#ffb347";
-						ctx.textBaseline = "middle";
-						ctx.fillText(sharedBanner, slotX + marginX + innerPadX, curY + 19);
-						curY += 38;
-						ctx.beginPath();
-						ctx.moveTo(slotX + marginX, curY);
-						ctx.lineTo(slotX + marginX + boxWidth, curY);
-						ctx.stroke();
-					}
-
-					// ----------------------------------------------------
-					// BOX 3: Message Body Lines
-					// ----------------------------------------------------
-					var bodyTokens = extractBodyTokens(bodyEl);
-					var bodyLines = [];
-					var curLineSegs = [];
-					var curLineWidth = 0;
-
-					function flushLine() {
-						bodyLines.push(curLineSegs);
-						curLineSegs = [];
-						curLineWidth = 0;
-					}
-
-					for (var t = 0; t < bodyTokens.length; t++) {
-						var tok = bodyTokens[t];
-						if (tok.isNewline) {
-							flushLine();
-							continue;
-						}
-						ctx.font = tok.isLink ? linkMonoFont : monoFont;
-						var tokW = ctx.measureText(tok.text).width;
-
-						if (curLineWidth + tokW > maxBodyWidth && curLineSegs.length > 0) {
-							if (/^\s+$/.test(tok.text)) continue;
-							flushLine();
-						}
-
-						if (tokW > maxBodyWidth) {
-							var rawStr = tok.text;
-							var subStr = "";
-							for (var chIdx = 0; chIdx < rawStr.length; chIdx++) {
-								var ch = rawStr[chIdx];
-								var subW = ctx.measureText(subStr + ch).width;
-								if (curLineWidth + subW > maxBodyWidth && (curLineSegs.length > 0 || subStr !== "")) {
-									if (subStr !== "") {
-										curLineSegs.push({ text: subStr, isLink: tok.isLink, width: ctx.measureText(subStr).width });
-									}
-									flushLine();
-									subStr = ch;
-								} else {
-									subStr += ch;
-								}
-							}
-							if (subStr !== "") {
-								var finalSubW = ctx.measureText(subStr).width;
-								curLineSegs.push({ text: subStr, isLink: tok.isLink, width: finalSubW });
-								curLineWidth += finalSubW;
-							}
-						} else {
-							curLineSegs.push({ text: tok.text, isLink: tok.isLink, width: tokW });
-							curLineWidth += tokW;
-						}
-					}
-					if (curLineSegs.length > 0 || bodyLines.length === 0) {
-						flushLine();
-					}
-
-					var bodyStartY = curY + 16;
-					var archiveFooterH = (totalCards > 1) ? 44 : 0;
-					var footY = marginY + boxHeight - archiveFooterH;
-					var maxAvailLines = Math.max(1, Math.floor((footY - bodyStartY - 8) / bodyLineHeight));
-					ctx.textBaseline = "top";
-
-					for (var bi = 0; bi < Math.min(bodyLines.length, maxAvailLines); bi++) {
-						var lineSegs = bodyLines[bi];
-						var segX = slotX + marginX + innerPadX;
-						var lineY = bodyStartY + (bi * bodyLineHeight);
-
-						for (var si = 0; si < lineSegs.length; si++) {
-							var seg = lineSegs[si];
-							if (seg.isLink) {
-								ctx.font = linkMonoFont;
-								ctx.fillStyle = "#ff5c26";
-								ctx.fillText(seg.text, segX, lineY);
-
-								ctx.strokeStyle = "#ff5c26";
-								ctx.lineWidth = 1.5;
-								ctx.beginPath();
-								ctx.moveTo(segX, lineY + 26);
-								ctx.lineTo(segX + seg.width, lineY + 26);
-								ctx.stroke();
-							} else {
-								ctx.font = monoFont;
-								ctx.fillStyle = "#ffb347";
-								ctx.fillText(seg.text, segX, lineY);
-							}
-							segX += seg.width;
-						}
-					}
-
-					// Bottom Box in archive: only included if totalCards > 1; if only one page/slot, don't include bottom box
-					// If a bottom box is included, there should only be a page number in it
-					if (totalCards > 1 && archiveFooterH > 0) {
-						ctx.fillStyle = "#1c1a17";
-						ctx.fillRect(slotX + marginX + 2, footY, boxWidth - 4, archiveFooterH - 2);
-
-						ctx.strokeStyle = "#543d2b";
-						ctx.lineWidth = 1;
-						ctx.beginPath();
-						ctx.moveTo(slotX + marginX, footY);
-						ctx.lineTo(slotX + marginX + boxWidth, footY);
-						ctx.stroke();
-
-						ctx.font = smallFont;
-						ctx.fillStyle = "#998e7d";
-						ctx.textBaseline = "middle";
-
-						// Only page number in bottom box
-						var pageTag = "Page " + pageNumber + " • Slot " + (c + 1) + " of " + totalCards;
-						var pageTagW = ctx.measureText(pageTag).width;
-						var pageX = slotX + marginX + (boxWidth - pageTagW) / 2;
-						ctx.fillText(pageTag, pageX, footY + (archiveFooterH / 2));
-					}
-				}
-			}
-
-			// Download Canvas As PNG
-			var filename = "Archive-Page-" + pageNumber + "-" + tabType + "-144DPI-SideBySide.png";
-			if (canvas.toBlob) {
-				canvas.toBlob(function(blob) {
-					if (!blob) return;
-					var url = URL.createObjectURL(blob);
-					var a = document.createElement("a");
-					a.href = url;
-					a.download = filename;
-					document.body.appendChild(a);
-					a.click();
-					setTimeout(function() {
-						document.body.removeChild(a);
-						URL.revokeObjectURL(url);
-					}, 1000);
-				}, "image/png");
-			} else {
-				var a = document.createElement("a");
-				a.href = canvas.toDataURL("image/png");
-				a.download = filename;
-				document.body.appendChild(a);
-				a.click();
-				setTimeout(function() {
-					document.body.removeChild(a);
-				}, 1000);
-			}
-
-			if (btn) {
-				btn.innerText = "[ ✓ Exported Side-by-Side PNG! ]";
-				setTimeout(function() { btn.innerText = origBtnText; }, 2000);
-			}
-		} catch (err) {
-			console.error("Error generating side-by-side archive PNG:", err);
-			if (btn) {
-				btn.innerText = "[ ✕ Error ]";
-				setTimeout(function() { btn.innerText = origBtnText; }, 2000);
-			}
-		}
-	}, 50);
-}
-
 </script>
 </head>
 <body>
@@ -6525,7 +6143,7 @@ if (!empty($_SESSION['mail_feedback'])) {
 
 	echo "<a href='index.php?tab=mail' class='mac-tab-link {$tab_class_mail}'>✉ Send Mail Form</a>";
 	echo "<a href='index.php?tab=letters' class='mac-tab-link {$tab_class_letters}'>📥 Letters" . ($letters_unread_total > 0 ? " ({$letters_unread_total} Unread)" : "") . "</a>";
-	echo "<a href='index.php?tab=archive' class='mac-tab-link {$tab_class_archive}'>📦 Archive" . ($total_arch_pages > 0 ? " ({$total_arch_pages} Pages)" : "") . "</a>";
+	echo "<a href='index.php?tab=archive' class='mac-tab-link {$tab_class_archive}'>📦 Archive" . ($total_arch_months > 0 ? " ({$total_arch_months} Months)" : "") . "</a>";
 	echo "<a href='index.php?tab=sent' class='mac-tab-link {$tab_class_sent}'>📤 Sent Outbox</a>";
 	echo "<a href='index.php?tab=comms' class='mac-tab-link {$tab_class_comms}'>⚙ Communication Controls</a>";
 	echo "<button type='button' class='mac-tab-link' onclick='toggleBlueprintModal(true)' style='cursor:pointer;'>📜 Protocol Blueprint</button>";
@@ -6993,260 +6611,187 @@ if (!empty($_SESSION['mail_feedback'])) {
 	}
 
 	// ----------------------------------------------------------
-	// TAB: ARCHIVE (ORGANIZED BY TAB IN IMMUTABLE 20-MESSAGE PAGES)
+	// TAB: ARCHIVE (SEPARATE MONTHLY READ-ONLY SQLITE DATABASES)
 	// ----------------------------------------------------------
 	elseif ($active_tab === 'archive') {
-		$arch_type = in_array($_GET['type'] ?? '', ['client', 'revealed', 'group'], true) ? $_GET['type'] : 'client';
+		$arch_type = in_array($_GET['type'] ?? '', ['all', 'client', 'revealed', 'group'], true) ? $_GET['type'] : 'all';
+		$available_archives = function_exists('get_available_archive_databases') ? get_available_archive_databases($pdo, $host_domain) : [];
+		$active_months = function_exists('get_active_archivable_months') ? get_active_archivable_months($pdo, $host_domain) : [];
 
-		$pages = ($arch_type === 'revealed') ? $revealed_arch_pages : (($arch_type === 'group') ? $group_arch_pages : $client_arch_pages);
-		$total_pages = count($pages);
-		$req_page = max(1, min($total_pages ?: 1, (int)($_GET['page'] ?? 1)));
+		$req_month = trim($_GET['month'] ?? '');
+		if ($req_month === '' && !empty($available_archives)) {
+			$req_month = $available_archives[0]['archive_month'] ?? '';
+		}
 
-		$archived_list = ($total_pages > 0) 
-			? (function_exists('get_archived_messages_for_tab') ? get_archived_messages_for_tab($pdo, $host_domain, $arch_type, $req_page) : [])
+		$selected_archive = null;
+		foreach ($available_archives as $ar) {
+			if (($ar['archive_month'] ?? '') === $req_month) {
+				$selected_archive = $ar;
+				break;
+			}
+		}
+
+		$archived_list = ($selected_archive && function_exists('get_archived_messages_for_month'))
+			? get_archived_messages_for_month($pdo, $host_domain, $req_month, $arch_type, $curr_folder)
 			: [];
 
 		echo "<div class='upload-panel'>";
 		echo "  <div class='upload-header' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>";
-		echo "    <span class='upload-header-title'>ARCHIVED LETTERS &mdash; " . strtoupper(htmlspecialchars($arch_type)) . " (" . $total_pages . " Pages" . ($total_pages > 0 ? " &mdash; Page {$req_page} of {$total_pages}" : "") . ")</span>";
+		echo "    <span class='upload-header-title'>MONTHLY ARCHIVES (READ-ONLY SQLITE)" . ($selected_archive ? " &mdash; " . htmlspecialchars($req_month) . " (" . count($archived_list) . " Letters)" : "") . "</span>";
 		echo "    <div style='display:flex; gap:8px; align-items:center; flex-wrap:wrap;'>";
 		echo "      <button type='button' class='mac-btn btn-toggle-all-rollup' onclick='toggleAllMessagesRollup()' style='padding:2px 8px;' title='Roll up or expand all letters'>[ 🔼 Roll Up All ]</button>";
 		echo "    </div>";
 		echo "  </div>";
 		echo "  <div class='upload-body'>";
 
-		// Archive Tabs
-		echo "    <div style='display:flex; gap:8px; margin-bottom:14px; border-bottom:2px solid var(--brass-stamped); padding-bottom:10px; flex-wrap:wrap;'>";
-		echo "      <a href='index.php?tab=archive&type=client' class='mac-btn" . ($arch_type === 'client' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>📥 Client Archive (" . count($client_arch_pages) . " Pages)</a>";
-		echo "      <a href='index.php?tab=archive&type=revealed' class='mac-btn" . ($arch_type === 'revealed' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>👁 Revealed Archive (" . count($revealed_arch_pages) . " Pages)</a>";
-		echo "      <a href='index.php?tab=archive&type=group' class='mac-btn" . ($arch_type === 'group' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>📢 Group Archive (" . count($group_arch_pages) . " Pages)</a>";
+		// Monthly Archive Database Selector
+		echo "    <div style='padding:10px 12px; background:var(--crucible-charcoal); border:1px solid var(--brass-stamped); margin-bottom:14px; border-radius:3px;'>";
+		echo "      <div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;'>";
+		echo "        <div>";
+		echo "          <strong style='font-size:12px; color:var(--filament-amber);'>Connected Monthly Databases (Read-Only):</strong>";
+		echo "          <div style='font-size:11px; opacity:0.8; margin-top:2px;'>Old monthly SQLite databases do not accept new messages. If an archive file is removed from the server, it is automatically unlisted.</div>";
+		echo "        </div>";
+		if (!empty($active_months) && empty($curr_folder)) {
+			echo "        <form action='index.php' method='POST' style='display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:0;' onsubmit=\"return confirm('Archive selected month into a separate read-only SQLite database?');\">";
+			echo "          <input type='hidden' name='action' value='archive_month_sqlite'>";
+			echo "          <select name='archive_month' class='mac-input' style='padding:3px 8px; font-size:12px;'>";
+			foreach ($active_months as $am) {
+				$ym = $am['ym'];
+				echo "            <option value='" . htmlspecialchars($ym) . "'>" . htmlspecialchars($ym) . " (" . (int)$am['msg_count'] . " active)</option>";
+			}
+			echo "          </select>";
+			echo "          <label style='font-size:11px; display:inline-flex; align-items:center; gap:4px; cursor:pointer;'>";
+			echo "            <input type='checkbox' name='prune_active' value='1' checked> Prune from active DB";
+			echo "          </label>";
+			echo "          <button type='submit' class='mac-btn mac-btn-default' style='padding:3px 10px; font-size:12px;'>[ 📦 Archive Month ]</button>";
+			echo "        </form>";
+		}
+		echo "      </div>";
+
+		if (!empty($available_archives)) {
+			echo "      <div style='display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;'>";
+			foreach ($available_archives as $ar) {
+				$m_val = $ar['archive_month'];
+				$is_sel = ($m_val === $req_month);
+				$btn_style = $is_sel
+					? "padding:4px 10px; font-weight:bold; background:var(--hot-letter-orange); color:#000; border:1px solid var(--filament-amber); text-decoration:none;"
+					: "padding:4px 10px; text-decoration:none;";
+				echo "        <a href='index.php?tab=archive&month=" . urlencode($m_val) . "&type=" . urlencode($arch_type) . "' class='mac-btn' style='{$btn_style}'>🗄 " . htmlspecialchars($m_val) . " (" . (int)$ar['message_count'] . ")</a>";
+			}
+			echo "      </div>";
+		} else {
+			echo "      <p style='font-size:12px; font-style:italic; margin:10px 0 0 0; opacity:0.8;'>No monthly SQLite archive databases are currently stored on this server.</p>";
+		}
 		echo "    </div>";
 
-		$arch_help = '';
-		if ($arch_type === 'revealed') {
-			$arch_help = 'Archive of external letters revealed to the server group (includes original receipt date and revelation date, ordered by date of revelation).';
-		} elseif ($arch_type === 'group') {
-			$arch_help = 'Archive of server group letters, including Central Transmitter correspondence and all inner-server letters.';
-		} else {
-			$arch_help = 'Client archive ONLY contains letters that are/were only visible to this client (including client copies of letters that were subsequently revealed).';
-		}
-		echo "    <p style='font-size:12px; opacity:0.85; margin:0 0 14px 0;'>" . htmlspecialchars($arch_help) . "</p>";
+		if ($selected_archive) {
+			$month_qs = "&month=" . urlencode($req_month);
+			echo "    <div style='display:flex; gap:8px; margin-bottom:14px; border-bottom:2px solid var(--brass-stamped); padding-bottom:10px; flex-wrap:wrap; align-items:center; justify-content:space-between;'>";
+			echo "      <div style='display:flex; gap:8px; flex-wrap:wrap;'>";
+			echo "        <a href='index.php?tab=archive{$month_qs}&type=all' class='mac-btn" . ($arch_type === 'all' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>📚 All Letters</a>";
+			echo "        <a href='index.php?tab=archive{$month_qs}&type=client' class='mac-btn" . ($arch_type === 'client' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>📥 Client</a>";
+			echo "        <a href='index.php?tab=archive{$month_qs}&type=revealed' class='mac-btn" . ($arch_type === 'revealed' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>👁 Revealed</a>";
+			echo "        <a href='index.php?tab=archive{$month_qs}&type=group' class='mac-btn" . ($arch_type === 'group' ? " mac-btn-default" : "") . "' style='padding:5px 14px; font-weight:bold;'>📢 Group</a>";
+			echo "      </div>";
+			echo "      <div style='display:flex; gap:8px; align-items:center;'>";
+			echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--brass-stamped); color:var(--illuminated-gold);'>🔒 READ-ONLY: " . htmlspecialchars($selected_archive['filename']) . "</span>";
+			echo "        <button type='button' class='mac-btn' onclick='printArchivePage()' style='padding:3px 10px; font-weight:bold;'>[ 🖨 Print / PDF ]</button>";
+			echo "      </div>";
+			echo "    </div>";
 
-		$render_page_nav = function() use ($arch_type, $req_page, $total_pages, $pages) {
-			if ($total_pages <= 0) return;
-			echo "<div class='archive-pagination-bar' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px; background:var(--crucible-charcoal); border:1px solid var(--brass-stamped); margin:12px 0;'>";
-			echo "  <div style='font-size:12px; color:var(--filament-amber);'>";
-			echo "    <strong>Archive Page {$req_page}</strong> of <strong>{$total_pages}</strong> &mdash; <em>(Exactly 20 letters per immutable page)</em>";
-			echo "  </div>";
-			echo "  <div style='display:flex; gap:6px; align-items:center; flex-wrap:wrap;'>";
-			if ($req_page > 1) {
-				$prev_p = $req_page - 1;
-				echo "    <a href='index.php?tab=archive&type={$arch_type}&page={$prev_p}' class='mac-btn' style='padding:2px 8px; text-decoration:none;'>[ « Previous ]</a>";
+			if (empty($archived_list)) {
+				echo "<p style='text-align:center; padding:30px 20px; font-style:italic;'>[ No letters matching this filter in " . htmlspecialchars($req_month) . ". ]</p>";
 			} else {
-				echo "    <span class='mac-btn' style='padding:2px 8px; opacity:0.35; cursor:not-allowed;'>[ « Previous ]</span>";
-			}
-			foreach ($pages as $p_row) {
-				$p_num = (int)$p_row['archive_page'];
-				$is_curr = ($p_num === $req_page);
-				$style = $is_curr ? "padding:2px 8px; font-weight:bold; background:var(--hot-letter-orange); color:#000; border:1px solid var(--filament-amber); text-decoration:none;" : "padding:2px 8px; text-decoration:none;";
-				echo "    <a href='index.php?tab=archive&type={$arch_type}&page={$p_num}' class='mac-btn' style='{$style}'>Page {$p_num}</a>";
-			}
-			if ($req_page < $total_pages) {
-				$next_p = $req_page + 1;
-				echo "    <a href='index.php?tab=archive&type={$arch_type}&page={$next_p}' class='mac-btn' style='padding:2px 8px; text-decoration:none;'>[ Next » ]</a>";
-			} else {
-				echo "    <span class='mac-btn' style='padding:2px 8px; opacity:0.35; cursor:not-allowed;'>[ Next » ]</span>";
-			}
-			echo "  </div>";
-			echo "</div>";
-		};
+				foreach ($archived_list as $msg) {
+					$is_sent = !empty($msg['is_sent_copy']);
+					$is_revealed = !empty($msg['shared_with_group']);
+					$display_subj = trim($msg['subject'] ?? '');
+					$is_hidden = isset($hidden_message_ids[$msg['id']]);
+					$hide_style = $is_hidden ? "style='display:none;'" : "";
+					$rollup_btn_text = $is_hidden ? "[ 🔽 Expand ]" : "[ 🔼 Roll Up ]";
 
-		// Render Top Page Nav
-		$render_page_nav();
-
-		if (!empty($archived_list)) {
-			echo "<div class='archive-export-toolbar' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; padding:10px 14px; background:var(--crucible-charcoal); border:1px solid var(--brass-stamped); margin:12px 0 16px 0; border-radius:3px;'>";
-			echo "  <div style='display:flex; gap:12px; align-items:center; flex-wrap:wrap;'>";
-			echo "    <span style='font-weight:bold; font-size:12px; color:var(--filament-amber);'>Page Print &amp; Export:</span>";
-			echo "    <label style='font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;' title='Omit unwanted or external letters in print and PNG export; an empty box where text could go will be shown without the subject.'>";
-			echo "      <input type='checkbox' id='chk-truncate-unknown-long' onchange='handleTruncateUnknownLongToggle(this)'>";
-			echo "      <span>Omit External Letters (Empty Box, No Subject)</span>";
-			echo "    </label>";
-			echo "    <button type='button' class='mac-btn' onclick='toggleAllArchiveSelection(true)' style='padding:2px 8px; font-size:11px;'>[ Select All ]</button>";
-			echo "    <button type='button' class='mac-btn' onclick='toggleAllArchiveSelection(false)' style='padding:2px 8px; font-size:11px;'>[ Deselect All ]</button>";
-			echo "  </div>";
-			echo "  <div style='display:flex; gap:8px; align-items:center; flex-wrap:wrap;'>";
-			echo "    <button type='button' class='mac-btn' onclick='printArchivePage()' style='padding:3px 12px; font-weight:bold;' title='Print this archive page or save as a PDF document (letters aligned side by side with 1-inch margins)'>[ 🖨 Print Archive / PDF ]</button>";
-			echo "    <button type='button' class='mac-btn mac-btn-default' onclick='exportArchivePageAsPng(" . (int)$req_page . ", " . json_encode($arch_type) . ", event)' style='padding:3px 12px; font-weight:bold;' title='Download this entire archive page as a side-by-side PNG (612pt x 792pt per page, 1-inch margins)'>[ 📷 Export Archive PNG (Side-by-Side) ]</button>";
-			echo "  </div>";
-			echo "</div>";
-		}
-
-		if (empty($archived_list)) {
-			echo "<p style='text-align:center; padding:30px 20px; font-style:italic;'>[ No completed archive pages (20 letters each) for " . htmlspecialchars(ucfirst($arch_type)) . " Letters yet. Archive pages are created once 20 older letters accumulate and remain permanently immutable. ]</p>";
-		} else {
-			foreach ($archived_list as $msg) {
-				$is_sent = !empty($msg['is_sent_copy']);
-				$is_revealed = !empty($msg['shared_with_group']);
-				$display_subj = trim($msg['subject'] ?? '');
-
-				$is_sender_local = !empty($msg['sender_host']) && function_exists('is_sender_in_server_group') ? is_sender_in_server_group($msg['sender_host'], $msg['sender_ip'] ?? '', $pdo) : false;
-				$is_external_flag = (!$is_sender_local && !$is_sent) ? '1' : '0';
-				$body_raw = trim($msg['message_body'] ?? '');
-				$body_len = strlen($body_raw);
-				$is_long_flag = ($body_len > 180 || substr_count($body_raw, "\n") >= 4) ? '1' : '0';
-
-				$is_hidden = isset($hidden_message_ids[$msg['id']]);
-				$hide_style = $is_hidden ? "style='display:none;'" : "";
-				$rollup_btn_text = $is_hidden ? "[ 🔽 Expand ]" : "[ 🔼 Roll Up ]";
-
-				$display_subj = trim($msg['subject'] ?? '');
-
-				// Compute From text
-				$clean_src = function_exists('format_address_display') ? format_address_display($msg['sender_url'] ?: $msg['sender_host']) : ($msg['sender_url'] ?: $msg['sender_host']);
-				if (!empty($msg['sender_name']) && $msg['sender_name'] !== $clean_src) {
-					$from_text = $msg['sender_name'] . " (" . $clean_src . ")";
-				} else {
-					$from_text = !empty($msg['sender_name']) ? $msg['sender_name'] : ($clean_src ?: ($is_sent ? 'This Site' : 'External Host'));
-				}
-
-				// Compute To text
-				$recip_raw = !empty($msg['all_recipients']) ? $msg['all_recipients'] : (!empty($msg['destination_url']) ? $msg['destination_url'] : ($msg['target_domain'] ?? ''));
-				if (!empty($recip_raw)) {
-					$to_text = function_exists('format_destination_display') ? format_destination_display($recip_raw, $pdo) : (function_exists('format_address_display') ? format_address_display($recip_raw) : $recip_raw);
-				} else {
-					$to_text = function_exists('format_address_display') ? format_address_display($host_domain) : $host_domain;
-				}
-
-				// Messages in archive lose Read/Unread information
-				echo "<div id='message-card-" . (int)$msg['id'] . "' class='scroll-message-container message-card-container' data-msg-id='" . (int)$msg['id'] . "' data-is-external='{$is_external_flag}' data-is-long='{$is_long_flag}' data-body-len='{$body_len}' style='margin-bottom:24px;'>";
-				echo "  <div class='scroll-spindle top'><div class='spindle-knob'></div><div class='spindle-rod'></div><div class='spindle-knob'></div></div>";
-				echo "  <div class='scroll-curl-rim top'></div>";
-				echo "  <div class='scroll-parchment-body' style='border:2px solid var(--brass-stamped);'>";
-
-				echo "    <div class='message-card-header' style='background:rgba(0,0,0,0.45); border-bottom:1px solid rgba(212,175,55,0.3); padding:8px 12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>";
-				echo "      <div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>";
-				echo "        <label class='archive-card-select-label' style='font-size:11px; display:inline-flex; align-items:center; gap:4px; margin-right:4px; cursor:pointer;' title='Include this letter when printing or exporting this archive page'>";
-				echo "          <input type='checkbox' class='archive-card-checkbox' checked data-card-id='" . (int)$msg['id'] . "' onchange='handleArchiveCardCheckbox(this)'>";
-				echo "          <span>Include</span>";
-				echo "        </label>";
-				echo "        <strong class='message-subject-text' style='font-size:15px; color:var(--illuminated-gold); font-family:Georgia, serif;'>" . htmlspecialchars($display_subj !== '' ? $display_subj : '(No Subject)') . "</strong>";
-				echo "      </div>";
-
-				echo "      <div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>";
-				echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--brass-stamped); color:var(--illuminated-gold);'>📦 ARCHIVE PAGE {$req_page}</span>";
-				if ($is_sent) {
-					echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--brass-stamped);'>📤 Sent Copy</span>";
-				}
-				if (!empty($msg['is_external_broadcast']) && !empty($msg['shared_with_group'])) {
-					echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--illuminated-gold); color:var(--illuminated-gold);'>📡 EXTERNAL BROADCAST</span>";
-				} elseif ($is_revealed) {
-					echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--illuminated-gold); color:var(--illuminated-gold);'>👥 REVEALED LETTER</span>";
-				}
-
-				if ($is_revealed) {
-					$rev_dt = !empty($msg['revealed_at']) ? $msg['revealed_at'] : $msg['received_at'];
-					echo "        <div style='font-size:11px; line-height:1.3; text-align:right;'>";
-					echo "          <div>📅 <strong>Original Received:</strong> " . htmlspecialchars($msg['received_at']) . "</div>";
-					echo "          <div style='color:var(--illuminated-gold);'>👁 <strong>Date of Revelation:</strong> " . htmlspecialchars($rev_dt) . "</div>";
-					echo "        </div>";
-				} else {
-					echo "        <span class='message-date-text' style='font-size:12px; opacity:0.9;'>Received: " . htmlspecialchars($msg['received_at']) . "</span>";
-				}
-
-				echo "        <button type='button' class='mac-btn btn-rollup-toggle' onclick='toggleMessageRollup(" . (int)$msg['id'] . ")' style='padding:2px 8px;' title='Roll up / expand letter message'>{$rollup_btn_text}</button>";
-				echo "      </div>";
-				echo "    </div>";
-
-				echo "    <div class='message-collapsible-section' {$hide_style}>";
-				echo "      <div class='scroll-flourish' style='margin:10px 0 12px 0;'>✦ ────────────── ⚜️ ────────────── ✦</div>";
-
-				// SECTION: Recipient & Sender Register (.scroll-box-prompt)
-				echo "      <div class='scroll-box-prompt message-party-bar' style='margin-bottom:12px;'>";
-				echo "        <div style='font-size:10.5px; text-transform:uppercase; letter-spacing:1px; color:#38bdf8; font-weight:bold; margin-bottom:6px;'>📜 Recipient &amp; Sender Register</div>";
-				echo "        <div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>";
-				echo "          <div class='message-to-text' style='font-size:12px;'><strong style='color:#7dd3fc;'>To:</strong> <span>" . htmlspecialchars($to_text) . "</span></div>";
-				echo "          <div class='message-from-text' style='font-size:12px; margin-left:auto; text-align:right;'><strong style='color:#7dd3fc;'>From:</strong> <span>" . htmlspecialchars($from_text) . "</span></div>";
-				echo "        </div>";
-
-				if (!empty($msg['is_external_broadcast']) && !empty($msg['shared_with_group'])) {
-				echo "        <div class='message-shared-banner' style='margin-top:8px; padding-top:6px; border-top:1px dashed rgba(56,189,248,0.3); font-size:11.5px; color:#bae6fd;'>";
-				echo "          📡 <strong>External Broadcast:</strong> Originating from External Main Contact Point <strong>" . htmlspecialchars($from_text) . "</strong> &mdash; <em>Delivered to Group under Revealed Letters</em>";
-				echo "        </div>";
-				} elseif ($is_revealed && empty($msg['is_server_group_letter']) && empty($msg['is_broadcast_from_main'])) {
-					$orig_to_str = '';
-					if (!empty($msg['all_recipients'])) {
-						$orig_to_str = function_exists('format_destination_display') ? format_destination_display($msg['all_recipients'], $pdo) : (function_exists('format_address_display') ? format_address_display($msg['all_recipients']) : $msg['all_recipients']);
-					} elseif (!empty($msg['target_domain'])) {
-						$orig_target_clean = function_exists('format_address_display') ? format_address_display($msg['target_domain']) : $msg['target_domain'];
-						$orig_target_name = function_exists('get_preset_name_for_destination') ? get_preset_name_for_destination($orig_target_clean, $pdo) : '';
-						$orig_to_str = !empty($orig_target_name) ? $orig_target_name : $orig_target_clean;
-					}
-					$display_to = $orig_to_str !== '' ? htmlspecialchars($orig_to_str) : 'Local Client';
-					$rev_dt_banner = !empty($msg['revealed_at']) ? $msg['revealed_at'] : $msg['received_at'];
-					echo "        <div class='message-shared-banner' style='margin-top:8px; padding-top:6px; border-top:1px dashed rgba(56,189,248,0.3); font-size:11.5px; color:#bae6fd;'>";
-					echo "          👁 <strong>Revealed External Letter:</strong> Originally received by <strong>{$display_to}</strong> on " . htmlspecialchars($msg['received_at']) . " &mdash; <em>Revealed to Server Group on " . htmlspecialchars($rev_dt_banner) . "</em>";
-					echo "        </div>";
-				}
-				echo "      </div>";
-
-				$body_html = function_exists('format_message_body_html') ? format_message_body_html($msg['message_body']) : htmlspecialchars($msg['message_body']);
-				echo "      <div class='archive-omitted-body-notice' style='display:none; padding:10px 14px; background:rgba(0,0,0,0.5); border:1px solid var(--brass-stamped); font-style:italic; font-size:12px; color:var(--filament-amber); border-radius:4px; margin-bottom:12px;'>";
-				echo "        [ ℹ️ Message body omitted &mdash; Long external letter from unknown source (Subject preserved in print / PNG) ]";
-				echo "      </div>";
-
-				// SECTION: Parchment Letter Content (.scroll-box-notes)
-				echo "      <div class='scroll-box-notes'>";
-				echo "        <div style='font-size:10.5px; text-transform:uppercase; letter-spacing:1px; color:var(--illuminated-gold); font-weight:bold; margin-bottom:8px; border-bottom:1px solid rgba(212,175,55,0.25); padding-bottom:4px;'>✍️ Parchment Letter Content</div>";
-				echo "        <div class='message-body-content' style='line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; color:#fef08a; font-size:13.5px;'>{$body_html}</div>";
-				echo "      </div>";
-
-				// SECTION: Metadata Grid (.scroll-meta-grid)
-				$origin_display = !empty($clean_src) ? $clean_src : 'Local Domain';
-				echo "      <div class='scroll-meta-grid'>";
-				echo "        <div><strong>Archive Location</strong><span>" . htmlspecialchars(ucfirst($arch_type)) . " (Page {$req_page})</span></div>";
-				echo "        <div><strong>Origin Host</strong><code>" . htmlspecialchars($origin_display) . "</code></div>";
-				echo "        <div><strong>Letter ID</strong><span>#" . (int)$msg['id'] . "</span></div>";
-				echo "        <div><strong>Receipt Stamp</strong><span>" . htmlspecialchars($msg['received_at']) . "</span></div>";
-				echo "      </div>";
-
-				// SECTION: Action Button Row (.action-button-row)
-				echo "      <div class='action-button-row message-card-footer'>";
-				echo "        <div class='message-status-text' style='font-size:11.5px; opacity:0.85; color:#d1d5db;'>";
-				echo "          <strong>Status:</strong> Preserved in " . htmlspecialchars(ucfirst($arch_type)) . " Archive &mdash; Page {$req_page}";
-				echo "        </div>";
-				echo "        <div style='display:flex; gap:8px; flex-wrap:wrap;'>";
-				if (!$is_sent) {
-					$raw_subj = trim($msg['subject'] ?? '');
-					$reply_subject = ($raw_subj !== '') ? ((stripos($raw_subj, 'Re:') === 0) ? $raw_subj : ('Re: ' . $raw_subj)) : '';
-					$is_sender_local = !empty($msg['sender_host']) && function_exists('is_sender_in_server_group') ? is_sender_in_server_group($msg['sender_host'], $msg['sender_ip'] ?? '', $pdo) : false;
-					if ($is_sender_local && !empty($msg['sender_name'])) {
-						$clean_reply_url = $msg['sender_name'];
+					$clean_src = function_exists('format_address_display') ? format_address_display($msg['sender_url'] ?: $msg['sender_host']) : ($msg['sender_url'] ?: $msg['sender_host']);
+					if (!empty($msg['sender_name']) && $msg['sender_name'] !== $clean_src) {
+						$from_text = $msg['sender_name'] . " (" . $clean_src . ")";
 					} else {
-						$clean_reply_url = function_exists('format_address_display') ? format_address_display($msg['sender_url'] ?: $msg['sender_host']) : ($msg['sender_url'] ?: $msg['sender_host']);
+						$from_text = !empty($msg['sender_name']) ? $msg['sender_name'] : ($clean_src ?: ($is_sent ? 'This Site' : 'External Host'));
 					}
-					$reply_href = 'index.php?tab=mail&reply_url=' . urlencode($clean_reply_url) . ($reply_subject !== '' ? '&reply_subject=' . urlencode($reply_subject) : '') . '&reply_to_id=' . (int)$msg['id'];
-					$is_external_flag = !$is_sender_local ? '1' : '0';
-					$js_reply_url = htmlspecialchars(json_encode($clean_reply_url), ENT_QUOTES, 'UTF-8');
-					$js_reply_href = htmlspecialchars(json_encode($reply_href), ENT_QUOTES, 'UTF-8');
-					echo "          <a href='" . htmlspecialchars($reply_href, ENT_QUOTES) . "' class='mac-btn mac-btn-default' style='padding:2px 8px;' onclick='return handleReplyClick(this, " . $js_reply_url . ", " . $js_reply_href . ", " . $is_external_flag . ");'>[ ↩ Reply ]</a>";
-				}
-				echo "          <button type='button' class='mac-btn btn-rollup-toggle' onclick='toggleMessageRollup(" . (int)$msg['id'] . ")' style='padding:2px 8px;' title='Roll up / expand letter message'>{$rollup_btn_text}</button>";
-				echo "          <button type='button' class='mac-btn' style='padding:2px 8px;' onclick='printSingleMessage(" . (int)$msg['id'] . ")' title='Print this letter or save as a PDF document (8.5x11 with 1-inch margins)'>[ 🖨 Print / PDF ]</button>";
-				echo "          <button type='button' class='mac-btn' style='padding:2px 8px;' onclick='downloadMessageAsPng(" . (int)$msg['id'] . ", event)' title='Download this message as printable PNG pages aligned side by side'>[ 📷 Download As PNG ]</button>";
-				echo "        </div>";
-				echo "      </div>";
 
-				echo "    </div>";
-				echo "  </div>";
-				echo "  <div class='scroll-curl-rim bottom'></div>";
-				echo "  <div class='scroll-spindle bottom'><div class='spindle-knob'></div><div class='spindle-rod'></div><div class='spindle-knob'></div></div>";
-				echo "</div>";
+					$recip_raw = !empty($msg['all_recipients']) ? $msg['all_recipients'] : (!empty($msg['destination_url']) ? $msg['destination_url'] : ($msg['target_domain'] ?? ''));
+					if (!empty($recip_raw)) {
+						$to_text = function_exists('format_destination_display') ? format_destination_display($recip_raw, $pdo) : (function_exists('format_address_display') ? format_address_display($recip_raw) : $recip_raw);
+					} else {
+						$to_text = function_exists('format_address_display') ? format_address_display($host_domain) : $host_domain;
+					}
+
+					echo "<div id='message-card-" . (int)$msg['id'] . "' class='scroll-message-container message-card-container' data-msg-id='" . (int)$msg['id'] . "' style='margin-bottom:24px;'>";
+					echo "  <div class='scroll-spindle top'><div class='spindle-knob'></div><div class='spindle-rod'></div><div class='spindle-knob'></div></div>";
+					echo "  <div class='scroll-curl-rim top'></div>";
+					echo "  <div class='scroll-parchment-body' style='border:2px solid var(--brass-stamped);'>";
+
+					echo "    <div class='message-card-header' style='background:rgba(0,0,0,0.45); border-bottom:1px solid rgba(212,175,55,0.3); padding:8px 12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>";
+					echo "      <div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>";
+					echo "        <strong class='message-subject-text' style='font-size:15px; color:var(--illuminated-gold); font-family:Georgia, serif;'>" . htmlspecialchars($display_subj !== '' ? $display_subj : '(No Subject)') . "</strong>";
+					echo "      </div>";
+
+					echo "      <div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>";
+					echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--brass-stamped); color:var(--illuminated-gold);'>🗄 " . htmlspecialchars($req_month) . "</span>";
+					if ($is_sent) {
+						echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--brass-stamped);'>📤 Sent Copy</span>";
+					}
+					if (!empty($msg['is_external_broadcast']) && !empty($msg['shared_with_group'])) {
+						echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--illuminated-gold); color:var(--illuminated-gold);'>📡 EXTERNAL BROADCAST</span>";
+					} elseif ($is_revealed) {
+						echo "        <span class='status-badge' style='background:rgba(0,0,0,0.5); border:1px solid var(--illuminated-gold); color:var(--illuminated-gold);'>👥 REVEALED LETTER</span>";
+					}
+					echo "        <span class='message-date-text' style='font-size:12px; opacity:0.9;'>Received: " . htmlspecialchars($msg['received_at']) . "</span>";
+					echo "        <button type='button' class='mac-btn btn-rollup-toggle' onclick='toggleMessageRollup(" . (int)$msg['id'] . ")' style='padding:2px 8px;' title='Roll up / expand letter message'>{$rollup_btn_text}</button>";
+					echo "      </div>";
+					echo "    </div>";
+
+					echo "    <div class='message-collapsible-section' {$hide_style}>";
+					echo "      <div class='scroll-flourish' style='margin:10px 0 12px 0;'>✦ ────────────── ⚜️ ────────────── ✦</div>";
+					echo "      <div class='scroll-box-prompt message-party-bar' style='margin-bottom:12px;'>";
+					echo "        <div style='font-size:10.5px; text-transform:uppercase; letter-spacing:1px; color:#38bdf8; font-weight:bold; margin-bottom:6px;'>📜 Recipient &amp; Sender Register</div>";
+					echo "        <div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>";
+					echo "          <div class='message-to-text' style='font-size:12px;'><strong style='color:#7dd3fc;'>To:</strong> <span>" . htmlspecialchars($to_text) . "</span></div>";
+					echo "          <div class='message-from-text' style='font-size:12px; margin-left:auto; text-align:right;'><strong style='color:#7dd3fc;'>From:</strong> <span>" . htmlspecialchars($from_text) . "</span></div>";
+					echo "        </div>";
+					echo "      </div>";
+
+					$body_html = function_exists('format_message_body_html') ? format_message_body_html($msg['message_body']) : htmlspecialchars($msg['message_body']);
+					echo "      <div class='scroll-box-notes'>";
+					echo "        <div style='font-size:10.5px; text-transform:uppercase; letter-spacing:1px; color:var(--illuminated-gold); font-weight:bold; margin-bottom:8px; border-bottom:1px solid rgba(212,175,55,0.25); padding-bottom:4px;'>✍️ Parchment Letter Content</div>";
+					echo "        <div class='message-body-content' style='line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; color:#fef08a; font-size:13.5px;'>{$body_html}</div>";
+					echo "      </div>";
+
+					$origin_display = !empty($clean_src) ? $clean_src : 'Local Domain';
+					echo "      <div class='scroll-meta-grid'>";
+					echo "        <div><strong>Archive Database</strong><span>" . htmlspecialchars($selected_archive['filename']) . " (Read-Only)</span></div>";
+					echo "        <div><strong>Origin Host</strong><code>" . htmlspecialchars($origin_display) . "</code></div>";
+					echo "        <div><strong>Letter ID</strong><span>#" . (int)$msg['id'] . "</span></div>";
+					echo "        <div><strong>Receipt Stamp</strong><span>" . htmlspecialchars($msg['received_at']) . "</span></div>";
+					echo "      </div>";
+
+					echo "      <div class='action-button-row message-card-footer'>";
+					echo "        <div class='message-status-text' style='font-size:11.5px; opacity:0.85; color:#d1d5db;'>";
+					echo "          <strong>Status:</strong> Read-Only Monthly Archive (" . htmlspecialchars($req_month) . ")";
+					echo "        </div>";
+					echo "        <div style='display:flex; gap:8px; flex-wrap:wrap;'>";
+					echo "          <button type='button' class='mac-btn btn-rollup-toggle' onclick='toggleMessageRollup(" . (int)$msg['id'] . ")' style='padding:2px 8px;' title='Roll up / expand letter message'>{$rollup_btn_text}</button>";
+					echo "          <button type='button' class='mac-btn' style='padding:2px 8px;' onclick='printSingleMessage(" . (int)$msg['id'] . ")' title='Print this letter or save as a PDF document'>[ 🖨 Print / PDF ]</button>";
+					echo "          <button type='button' class='mac-btn' style='padding:2px 8px;' onclick='downloadMessageAsPng(" . (int)$msg['id'] . ", event)' title='Download this letter as PNG'>[ 📷 Download As PNG ]</button>";
+					echo "        </div>";
+					echo "      </div>";
+
+					echo "    </div>";
+					echo "  </div>";
+					echo "  <div class='scroll-curl-rim bottom'></div>";
+					echo "  <div class='scroll-spindle bottom'><div class='spindle-knob'></div><div class='spindle-rod'></div><div class='spindle-knob'></div></div>";
+					echo "</div>";
+				}
 			}
 		}
-
-		// Render Bottom Page Nav
-		$render_page_nav();
 
 		echo "  </div>";
 		echo "</div>";

@@ -291,15 +291,17 @@ try {
             PRIMARY KEY (message_id, domain)
         );
 
-        CREATE TABLE IF NOT EXISTS message_archives (
-            message_id INTEGER NOT NULL,
+        CREATE TABLE IF NOT EXISTS archive_databases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
             domain TEXT NOT NULL,
-            tab_type TEXT NOT NULL DEFAULT 'client',
-            archive_page INTEGER NOT NULL DEFAULT 1,
-            archived_at TEXT DEFAULT (datetime('now')),
-            PRIMARY KEY (message_id, domain, tab_type)
+            archive_month TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            message_count INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(domain, archive_month)
         );
-        CREATE INDEX IF NOT EXISTS idx_msg_archive_dom ON message_archives(domain, archived_at);
+        CREATE INDEX IF NOT EXISTS idx_archive_dbs_dom_month ON archive_databases(domain, archive_month DESC);
 
         CREATE TABLE IF NOT EXISTS message_rollups (
             message_id INTEGER NOT NULL,
@@ -669,7 +671,9 @@ if (!function_exists('parse_recipient_destination')) {
 
         $user_clean = ($user !== null && $user !== '') ? trim($user) : null;
         $clean = (!empty($user_clean)) ? ($host . '/' . $user_clean) : $host;
-        $endpoint = 'https://' . $host . '/hotletter/index.php';
+        $endpoint = (!empty($user_clean))
+            ? ('https://' . $host . '/' . $user_clean . '/hotletter/index.php')
+            : ('https://' . $host . '/hotletter/index.php');
 
         return [
             'raw'      => $raw,
@@ -869,12 +873,8 @@ if (!function_exists('is_client_admin_user')) {
 
 if (!function_exists('get_local_server_clients')) {
     /**
-     * Retrieve all accounts / clients installed on the local server.
-     * Uses the exact installer script registry detection:
-     * 1. /etc/tricurse/installations.json (and ~/.local/share/tricurse/installations.json)
-     * 2. /etc/tricurse/<domain>/contact.conf
-     * 3. Current host execution directory
-     * Strictly filters out raw IP addresses and isolates subdomains from parent domains.
+     * Retrieve the single active installation on this server (one domain per server/IP).
+     * Strictly filters out raw IP addresses and loopback aliases.
      */
     function get_local_server_clients($pdo = null) {
         $pdo = $pdo ?: (function_exists('get_db') ? get_db() : ($GLOBALS['pdo'] ?? null));
@@ -882,69 +882,6 @@ if (!function_exists('get_local_server_clients')) {
         $curr_dom = strtolower(trim(preg_replace('/:[0-9]+$/', '', $curr_dom)));
         $clients_map = [];
 
-        // 1. Read from installations.json registries (matching installer script & contact_list.php)
-        $reg_files = array_filter([
-            getenv('REG_FILE') ?: '',
-            getenv('TRICURSE_REGISTRY') ?: '',
-            '/etc/tricurse/installations.json',
-            (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
-        ]);
-
-        foreach ($reg_files as $rf) {
-            if ($rf !== '' && file_exists($rf)) {
-                $data = @json_decode(@file_get_contents($rf), true);
-                if (is_array($data)) {
-                    foreach ($data as $item) {
-                        $d = strtolower(trim(preg_replace('/:[0-9]+$/', '', $item['domain'] ?? '')));
-                        // Strictly filter out IP addresses, empty strings, and loopback aliases
-                        if ($d === '' || filter_var($d, FILTER_VALIDATE_IP) || preg_match('/^[0-9\.\:]+$/', $d) || $d === 'localhost') {
-                            continue;
-                        }
-                        $wb = $item['webroot'] ?? '';
-                        $db_p = $item['db_path'] ?? (!empty($item['messages_dir']) ? rtrim($item['messages_dir'], '/\\') . '/contact.sqlite' : '');
-                        $clients_map[$d] = [
-                            'domain'      => $d,
-                            'client_name' => trim($item['client_name'] ?? ''),
-                            'role'        => $item['role'] ?? 'main',
-                            'webroot'     => $wb,
-                            'db_path'     => $db_p
-                        ];
-                    }
-                }
-            }
-        }
-
-        // 2. Scan /etc/tricurse/*/contact.conf for any installations not yet in json
-        if (is_dir('/etc/tricurse')) {
-            $dirs = @glob('/etc/tricurse/*/contact.conf');
-            if ($dirs) {
-                foreach ($dirs as $cf) {
-                    $d = strtolower(trim(preg_replace('/:[0-9]+$/', '', basename(dirname($cf)))));
-                    if ($d === '' || filter_var($d, FILTER_VALIDATE_IP) || preg_match('/^[0-9\.\:]+$/', $d) || $d === 'localhost') {
-                        continue;
-                    }
-                    $client_name = ''; $server_role = 'main'; $webroot = ''; $sqlite_path = ''; $messages_dir = '';
-                    @include $cf;
-                    $db_p = $sqlite_path ?: ($messages_dir ? rtrim($messages_dir, '/\\') . '/contact.sqlite' : '');
-                    if (!isset($clients_map[$d])) {
-                        $clients_map[$d] = [
-                            'domain'      => $d,
-                            'client_name' => trim($client_name),
-                            'role'        => $server_role ?: 'main',
-                            'webroot'     => $webroot,
-                            'db_path'     => $db_p
-                        ];
-                    } elseif (empty($clients_map[$d]['client_name']) && !empty($client_name)) {
-                        $clients_map[$d]['client_name'] = trim($client_name);
-                    }
-                    if (empty($clients_map[$d]['db_path']) && !empty($db_p)) {
-                        $clients_map[$d]['db_path'] = $db_p;
-                    }
-                }
-            }
-        }
-
-        // 3. Ensure the current running host site is registered with active webroot
         if ($curr_dom !== '' && !filter_var($curr_dom, FILTER_VALIDATE_IP) && !preg_match('/^[0-9\.\:]+$/', $curr_dom) && $curr_dom !== 'localhost') {
             $running_dir = rtrim(str_replace('\\', '/', dirname(__DIR__)), '/');
             if (!file_exists($running_dir . '/index.php')) {
@@ -954,21 +891,14 @@ if (!function_exists('get_local_server_clients')) {
                 $running_dir = rtrim(str_replace('\\', '/', $_SERVER['DOCUMENT_ROOT']), '/');
             }
 
-            if (!isset($clients_map[$curr_dom])) {
-                $curr_role = function_exists('get_setting') ? get_setting('server_role', 'main', $curr_dom) : 'main';
-                $curr_name = function_exists('get_client_name') ? get_client_name($pdo, $curr_dom) : '';
-                $clients_map[$curr_dom] = [
-                    'domain'      => $curr_dom,
-                    'client_name' => $curr_name ?: $curr_dom,
-                    'role'        => $curr_role,
-                    'webroot'     => $running_dir
-                ];
-            } else {
-                // Ensure active webroot is recognized for the current running host
-                if (empty($clients_map[$curr_dom]['webroot']) || !file_exists($clients_map[$curr_dom]['webroot'] . '/index.php')) {
-                    $clients_map[$curr_dom]['webroot'] = $running_dir;
-                }
-            }
+            $curr_role = function_exists('get_setting') ? get_setting('server_role', 'main', $curr_dom) : 'main';
+            $curr_name = function_exists('get_client_name') ? get_client_name($pdo, $curr_dom) : '';
+            $clients_map[$curr_dom] = [
+                'domain'      => $curr_dom,
+                'client_name' => $curr_name ?: $curr_dom,
+                'role'        => $curr_role,
+                'webroot'     => $running_dir
+            ];
         }
 
         $result = [];
@@ -1355,30 +1285,21 @@ if (!function_exists('check_destination_availability')) {
         }
 
         // 2. External Website Probe
+        // Only hotletter/index.php within the specified directory is probed.
         $base_url = $endpoint;
         if (!preg_match('#^https?://#i', $base_url)) {
             $base_url = 'https://' . ltrim($base_url, '/');
         }
 
-        $candidates = [];
-        $parsed_path = parse_url($base_url, PHP_URL_PATH) ?: '';
-        $has_explicit_subpath = ($parsed_path !== '' && $parsed_path !== '/' && !preg_match('#^/index\.php$#i', $parsed_path));
-
-        if ($has_explicit_subpath) {
-            // User entered an explicit subpath (e.g. site.com/contact or site.com/mail)
-            $candidates[] = $base_url;
-            if (substr($base_url, -1) !== '/' && !preg_match('#\.[a-z0-9]+$#i', $base_url)) {
-                $candidates[] = $base_url . '/';
-            }
+        $trimmed = rtrim($base_url, '/');
+        if (preg_match('#/hotletter/index\.php$#i', $trimmed)) {
+            $probe_url = $trimmed;
+        } elseif (preg_match('#/hotletter$#i', $trimmed)) {
+            $probe_url = $trimmed . '/index.php';
         } else {
-            // Probe /hotletter/ first per specification, with fallback to /contact/ and root /
-            $trimmed = rtrim($base_url, '/');
-            $candidates[] = $trimmed . '/hotletter/';
-            $candidates[] = $trimmed . '/hotletter';
-            $candidates[] = $trimmed . '/contact/';
-            $candidates[] = $trimmed . '/contact';
-            $candidates[] = $trimmed . '/';
+            $probe_url = $trimmed . '/hotletter/index.php';
         }
+        $candidates = [$probe_url];
 
         $last_res = null;
         foreach ($candidates as $target_url) {
@@ -2319,23 +2240,13 @@ if (!function_exists('get_server_group_domains')) {
             if (!empty($main_sub)) $domains[] = $main_sub;
         }
 
-        // 5. Current host/domain
+        // 5. Current host/domain (single domain per server)
         if (function_exists('get_current_domain')) {
             $cur = get_current_domain();
             if (!empty($cur)) $domains[] = $cur;
         }
         if (!empty($_SERVER['HTTP_HOST'])) {
             $domains[] = $_SERVER['HTTP_HOST'];
-        }
-
-        // 6. From /etc/tricurse/installations.json if present
-        if (file_exists('/etc/tricurse/installations.json')) {
-            $installs = @json_decode(@file_get_contents('/etc/tricurse/installations.json'), true);
-            if (is_array($installs)) {
-                foreach ($installs as $inst) {
-                    if (!empty($inst['domain'])) $domains[] = $inst['domain'];
-                }
-            }
         }
 
         // Normalize all domains (lowercase, strip port, strip scheme/path)
@@ -2794,18 +2705,6 @@ if (!function_exists('get_inbox_messages_for_domain')) {
         $where_clauses[] = "(shared_with_group = 1 AND is_sent_copy = 0)";
 
         $where_sql = '(' . implode(' OR ', $where_clauses) . ')';
-        $arch_tab_clause = "";
-        $arch_params = [];
-        if (!empty($tab_type) && in_array($tab_type, ['client', 'revealed', 'group'], true)) {
-            $arch_tab_clause = " AND tab_type = ?";
-            $arch_params[] = $tab_type;
-        }
-
-        $params[] = $dom;
-        $params[] = $base_host;
-        foreach ($arch_params as $ap) {
-            $params[] = $ap;
-        }
         $params[] = $dom;
         $params[] = $base_host;
 
@@ -2813,8 +2712,6 @@ if (!function_exists('get_inbox_messages_for_domain')) {
             SELECT * FROM incoming_messages 
             WHERE $where_sql 
               AND id NOT IN (
-                  SELECT message_id FROM message_archives WHERE (domain = ? OR domain = ?)$arch_tab_clause
-                  UNION
                   SELECT message_id FROM message_deletions WHERE domain = ? OR domain = ?
               )
             ORDER BY id DESC";
@@ -3023,99 +2920,6 @@ if (!function_exists('get_inbox_messages_for_domain')) {
                 }
                 return ($dt_b <=> $dt_a);
             });
-
-            // Batch-flush model:
-            // The inbox retains incoming letters up to 20.
-            // When the 21st letter arrives (or count > 20), full pages of 20 (the previous older letters)
-            // are flushed as immutable 20-letter pages to message_archives, leaving the newest
-            // remainder (e.g. 1 letter on the 21st) in the active inbox.
-            $tab_count = count($tab_rows);
-            if ($tab_count > 20) {
-                // Calculate number of completed 20-letter pages to flush
-                $pages_to_flush = (int)floor(($tab_count - 1) / 20);
-                $letters_to_archive_count = $pages_to_flush * 20;
-                $inbox_keep_count = $tab_count - $letters_to_archive_count;
-
-                // $tab_rows is sorted newest first ($dt_b <=> $dt_a)
-                // Newest letters remain in the active inbox
-                $inbox_letters = array_slice($tab_rows, 0, $inbox_keep_count);
-                // Previous older letters are flushed to the archive vault
-                $older_letters = array_slice($tab_rows, $inbox_keep_count);
-
-                $arch_tab = in_array($tab_type, ['client', 'revealed', 'group'], true) ? $tab_type : 'client';
-
-                // Find current archive_page for this domain and tab
-                $page_stmt = $pdo->prepare("
-                    SELECT archive_page, COUNT(DISTINCT message_id) as cnt 
-                    FROM message_archives 
-                    WHERE (domain = ? OR domain = ?) AND tab_type = ? 
-                    GROUP BY archive_page 
-                    ORDER BY archive_page DESC LIMIT 1
-                ");
-                $page_stmt->execute([$dom, $base_host, $arch_tab]);
-                $latest_p = $page_stmt->fetch(PDO::FETCH_ASSOC);
-
-                $target_page = 1;
-                $slots_left = 20;
-                if ($latest_p) {
-                    $target_page = (int)$latest_p['archive_page'];
-                    $slots_left = 20 - (int)$latest_p['cnt'];
-                    if ($slots_left <= 0) {
-                        $target_page++;
-                        $slots_left = 20;
-                    }
-                }
-
-                $ins_archive = $pdo->prepare("INSERT OR IGNORE INTO message_archives (message_id, domain, tab_type, archive_page, archived_at) VALUES (?, ?, ?, ?, datetime('now'))");
-
-                $check_dup_stmt = $pdo->prepare("
-                    SELECT id, subject, message_body FROM incoming_messages 
-                    WHERE (sender_host = ? OR sender_url = ? OR ? = '')
-                      AND received_at >= datetime(?, '-24 hours')
-                      AND received_at <= datetime(?, '+24 hours')
-                ");
-
-                // Reverse $older_letters so oldest letters enter the earliest target page first
-                $older_letters = array_reverse($older_letters);
-
-                $ids_to_archive = [];
-                foreach ($older_letters as $ol) {
-                    $mid = (int)$ol['id'];
-                    if ($mid <= 0) continue;
-                    $ids_to_archive[] = $mid;
-
-                    $s_host = trim($ol['sender_host'] ?? '');
-                    $s_url  = trim($ol['sender_url'] ?? '');
-                    $subj_clean = strtolower(trim(preg_replace('/^re:\s*/i', '', $ol['subject'] ?? '')));
-                    $body_clean = trim($ol['message_body'] ?? '');
-                    $rec_at = !empty($ol['received_at']) ? $ol['received_at'] : date('Y-m-d H:i:s');
-
-                    $check_dup_stmt->execute([$s_host, $s_url ?: $s_host, $s_host, $rec_at, $rec_at]);
-                    $cand_rows = $check_dup_stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-                    foreach ($cand_rows as $cr) {
-                        $c_subj = strtolower(trim(preg_replace('/^re:\s*/i', '', $cr['subject'] ?? '')));
-                        $c_body = trim($cr['message_body'] ?? '');
-                        if ($c_subj === $subj_clean && $c_body === $body_clean) {
-                            $ids_to_archive[] = (int)$cr['id'];
-                        }
-                    }
-                }
-
-                $ids_to_archive = array_unique($ids_to_archive);
-                foreach ($ids_to_archive as $mid) {
-                    if ($slots_left <= 0) {
-                        $target_page++;
-                        $slots_left = 20;
-                    }
-                    $ins_archive->execute([$mid, $dom, $arch_tab, $target_page]);
-                    if ($base_host !== '' && $base_host !== $dom) {
-                        $ins_archive->execute([$mid, $base_host, $arch_tab, $target_page]);
-                    }
-                    $slots_left--;
-                }
-
-                return $inbox_letters;
-            }
 
             return $tab_rows;
         } catch (Exception $e) {
@@ -3523,20 +3327,16 @@ if (!function_exists('count_archived_messages_for_period')) {
 
 if (!function_exists('count_archived_messages_for_domain')) {
     /**
-     * Count total unique archived messages for a domain across all pages.
-     * Optimized for fixed pages (uses indexed count without date formatting).
+     * Count total archived messages across all available monthly archive databases for a domain.
      */
     function count_archived_messages_for_domain($pdo, $domain) {
         if (!$pdo) return 0;
-        $dom = $domain ?: (function_exists('get_current_domain') ? get_current_domain() : 'localhost');
-        $base = strtolower(trim(preg_replace('/:[0-9]+$/', '', $dom)));
-        try {
-            $stmt = $pdo->prepare("SELECT COUNT(DISTINCT message_id) FROM message_archives WHERE domain = ? OR domain = ?");
-            $stmt->execute([$dom, $base]);
-            return (int)$stmt->fetchColumn();
-        } catch (Exception $e) {
-            return 0;
+        $archives = function_exists('get_available_archive_databases') ? get_available_archive_databases($pdo, $domain) : [];
+        $total = 0;
+        foreach ($archives as $a) {
+            $total += (int)($a['message_count'] ?? 0);
         }
+        return $total;
     }
 }
 
@@ -3572,101 +3372,85 @@ if (!function_exists('get_archive_periods_for_domain')) {
     }
 }
 
-if (!function_exists('get_archived_messages_for_domain')) {
+if (!function_exists('get_archive_storage_dir')) {
     /**
-     * Retrieve archived messages for a domain filtered by month and year.
-     * Deduplicates by message signature so duplicate copies do not appear repeatedly.
-     * Supports limit and offset for pagination (showing 20 per page).
+     * Resolve the directory where monthly read-only SQLite archive databases are stored.
      */
-    function get_archived_messages_for_domain($pdo, $domain, $year = null, $month = null, $limit = 20, $offset = 0) {
-        if (!$pdo) return [];
-        if (function_exists('sync_incoming_local_recipients')) {
-            sync_incoming_local_recipients($pdo);
+    function get_archive_storage_dir($pdo = null) {
+        $base_db = $GLOBALS['sqlite_path'] ?? (__DIR__ . '/contact.sqlite');
+        if ($pdo) {
+            try {
+                $db_list = $pdo->query("PRAGMA database_list")->fetchAll(PDO::FETCH_ASSOC);
+                foreach ($db_list as $row) {
+                    if (($row['name'] ?? '') === 'main' && !empty($row['file'])) {
+                        $base_db = $row['file'];
+                        break;
+                    }
+                }
+            } catch (Exception $e) {}
         }
+        return rtrim(dirname($base_db), '/\\') . '/archives';
+    }
+}
+
+if (!function_exists('get_available_archive_databases')) {
+    /**
+     * Return available monthly archive SQLite databases for a domain.
+     * Verifies each file still exists on the server; if removed, prunes its record
+     * from archive_databases so hotletter.band no longer references it as available.
+     */
+    function get_available_archive_databases($pdo, $domain) {
+        if (!$pdo) return [];
         $dom = $domain ?: (function_exists('get_current_domain') ? get_current_domain() : 'localhost');
         $base = strtolower(trim(preg_replace('/:[0-9]+$/', '', $dom)));
 
-        $where = "(ma.domain = ? OR ma.domain = ?)";
-        $params = [$dom, $base];
-
-        if (!empty($year) && $year !== 'all') {
-            $where .= " AND strftime('%Y', COALESCE(im.received_at, ma.archived_at, 'now')) = ?";
-            $params[] = sprintf('%04d', (int)$year);
-        }
-        if (!empty($month) && $month !== 'all') {
-            $where .= " AND strftime('%m', COALESCE(im.received_at, ma.archived_at, 'now')) = ?";
-            $params[] = sprintf('%02d', (int)$month);
-        }
-
-        $sql = "
-            SELECT im.*, ma.archived_at
-            FROM message_archives ma
-            JOIN incoming_messages im ON ma.message_id = im.id
-            WHERE $where
-            ORDER BY im.id DESC";
-
         try {
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute($params);
+            $stmt = $pdo->prepare("
+                SELECT id, domain, archive_month, filename, file_path, message_count, created_at
+                FROM archive_databases
+                WHERE domain = ? OR domain = ?
+                ORDER BY archive_month DESC
+            ");
+            $stmt->execute([$dom, $base]);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-            $read_stmt = $pdo->prepare("SELECT count(*) FROM message_reads WHERE message_id = ? AND (domain = ? OR domain = ?)");
+            $available = [];
+            $seen_months = [];
+            $del_stmt = $pdo->prepare("DELETE FROM archive_databases WHERE id = ?");
 
-            $deduped = [];
-            $seen_sigs = [];
-            foreach ($rows as $r) {
-                $clean_sender = strtolower(trim(function_exists('format_address_display') ? format_address_display($r['sender_url'] ?: $r['sender_host']) : ($r['sender_url'] ?: $r['sender_host'])));
-                $clean_subj = strtolower(trim(preg_replace('/^re:\s*/i', '', $r['subject'] ?? '')));
-                $clean_body = strtolower(trim($r['message_body'] ?? ''));
-                $time_window = !empty($r['received_at']) ? date('Y-m-d', strtotime($r['received_at'])) : date('Y-m-d');
-                $r_folder = strtolower(trim($r['recipient_user'] ?? ''));
-                $sig = md5($clean_sender . '||' . $clean_subj . '||' . $clean_body . '||' . $time_window . '||' . $r_folder);
-
-                if (isset($seen_sigs[$sig])) {
+            foreach ($rows as $row) {
+                $fpath = $row['file_path'] ?? '';
+                if ($fpath === '' || !file_exists($fpath) || !is_readable($fpath)) {
+                    // File was removed from server access — dereference it automatically
+                    $del_stmt->execute([(int)$row['id']]);
                     continue;
                 }
-                $seen_sigs[$sig] = true;
-
-                $read_stmt->execute([$r['id'], $dom, $base]);
-                $has_read_record = ($read_stmt->fetchColumn() > 0);
-                $r['is_read'] = (!empty($r['is_read']) || $has_read_record) ? 1 : 0;
-
-                $deduped[] = $r;
+                $m = $row['archive_month'];
+                if (isset($seen_months[$m])) continue;
+                $seen_months[$m] = true;
+                $available[] = $row;
             }
-
-            $lim = (int)$limit > 0 ? (int)$limit : 20;
-            $off = (int)$offset >= 0 ? (int)$offset : 0;
-            return array_slice($deduped, $off, $lim);
+            return $available;
         } catch (Exception $e) {
             return [];
         }
     }
 }
 
-if (!function_exists('get_archive_pages_for_tab')) {
+if (!function_exists('get_active_archivable_months')) {
     /**
-     * Retrieve list of completed archive pages (20 messages each) for a domain and tab.
-     * Whenever an archive page is made, it includes 20 messages and remains immutable.
+     * Return distinct YYYY-MM months present in active incoming_messages for a domain.
      */
-    function get_archive_pages_for_tab($pdo, $domain, $tab_type = 'client') {
+    function get_active_archivable_months($pdo, $domain) {
         if (!$pdo) return [];
-        $dom = $domain ?: (function_exists('get_current_domain') ? get_current_domain() : 'localhost');
-        $base = strtolower(trim(preg_replace('/:[0-9]+$/', '', $dom)));
-        $arch_tab = in_array($tab_type, ['client', 'revealed', 'group'], true) ? $tab_type : 'client';
-
         try {
-            $stmt = $pdo->prepare("
-                SELECT ma.archive_page, COUNT(DISTINCT ma.message_id) as msg_count,
-                       MIN(im.received_at) as earliest_dt,
-                       MAX(COALESCE(im.revealed_at, im.received_at)) as latest_dt
-                FROM message_archives ma
-                JOIN incoming_messages im ON ma.message_id = im.id
-                WHERE (ma.domain = ? OR ma.domain = ?) AND ma.tab_type = ?
-                GROUP BY ma.archive_page
-                HAVING msg_count >= 20
-                ORDER BY ma.archive_page ASC
+            $stmt = $pdo->query("
+                SELECT strftime('%Y-%m', COALESCE(received_at, 'now')) AS ym, COUNT(*) AS msg_count
+                FROM incoming_messages
+                GROUP BY ym
+                HAVING ym IS NOT NULL AND ym != ''
+                ORDER BY ym DESC
             ");
-            $stmt->execute([$dom, $base, $arch_tab]);
             return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
         } catch (Exception $e) {
             return [];
@@ -3674,51 +3458,202 @@ if (!function_exists('get_archive_pages_for_tab')) {
     }
 }
 
-if (!function_exists('get_archived_messages_for_tab')) {
+if (!function_exists('archive_month_to_sqlite')) {
     /**
-     * Retrieve the 20 messages for an archive page.
-     * Messages moved to the archive lose their Read/Unread information.
+     * Export a month (YYYY-MM) of incoming_messages into a standalone read-only SQLite
+     * archive database, register it in archive_databases, and optionally prune those
+     * messages from the active database.
      */
-    function get_archived_messages_for_tab($pdo, $domain, $tab_type = 'client', $page = 1) {
-        if (!$pdo) return [];
+    function archive_month_to_sqlite($pdo, $domain, $year_month, $prune_active = true) {
+        if (!$pdo || !preg_match('/^\d{4}-\d{2}$/', $year_month)) {
+            return ['success' => false, 'error' => 'Invalid year-month format (expected YYYY-MM).'];
+        }
         $dom = $domain ?: (function_exists('get_current_domain') ? get_current_domain() : 'localhost');
         $base = strtolower(trim(preg_replace('/:[0-9]+$/', '', $dom)));
-        $arch_tab = in_array($tab_type, ['client', 'revealed', 'group'], true) ? $tab_type : 'client';
-        $page_num = max(1, (int)$page);
 
-        $order_by = ($arch_tab === 'revealed') 
-            ? "ORDER BY COALESCE(im.revealed_at, im.received_at) DESC, im.id DESC"
-            : "ORDER BY im.received_at DESC, im.id DESC";
+        $arch_dir = get_archive_storage_dir($pdo);
+        if (!is_dir($arch_dir) && !@mkdir($arch_dir, 0750, true)) {
+            return ['success' => false, 'error' => "Unable to create archive directory: {$arch_dir}"];
+        }
+
+        $safe_dom = preg_replace('/[^a-z0-9._-]/i', '_', $base ?: 'site');
+        $filename = "contact_{$safe_dom}_{$year_month}.sqlite";
+        $file_path = $arch_dir . '/' . $filename;
 
         try {
             $stmt = $pdo->prepare("
-                SELECT im.*, ma.archive_page, ma.archived_at, ma.tab_type
-                FROM message_archives ma
-                JOIN incoming_messages im ON ma.message_id = im.id
-                WHERE (ma.domain = ? OR ma.domain = ?) AND ma.tab_type = ? AND ma.archive_page = ?
-                $order_by
-                LIMIT 20
+                SELECT * FROM incoming_messages
+                WHERE strftime('%Y-%m', COALESCE(received_at, 'now')) = ?
+                ORDER BY id ASC
             ");
-            $stmt->execute([$dom, $base, $arch_tab, $page_num]);
+            $stmt->execute([$year_month]);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-            $deduped = [];
+            if (empty($rows)) {
+                return ['success' => false, 'error' => "No messages found in active database for {$year_month}."];
+            }
+
+            $arch_pdo = new PDO("sqlite:" . $file_path);
+            $arch_pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            $arch_pdo->exec("
+                CREATE TABLE IF NOT EXISTS incoming_messages (
+                    id INTEGER PRIMARY KEY,
+                    sender_name TEXT DEFAULT '',
+                    sender_url TEXT DEFAULT '',
+                    sender_host TEXT DEFAULT '',
+                    sender_ip TEXT DEFAULT '',
+                    subject TEXT DEFAULT '',
+                    message_body TEXT NOT NULL,
+                    all_recipients TEXT DEFAULT NULL,
+                    target_domain TEXT DEFAULT '',
+                    recipient_user TEXT DEFAULT '',
+                    is_read INTEGER DEFAULT 0,
+                    is_sent_copy INTEGER DEFAULT 0,
+                    is_external_broadcast INTEGER DEFAULT 0,
+                    shared_with_group INTEGER DEFAULT 0,
+                    revealed_at TEXT DEFAULT NULL,
+                    received_at TEXT DEFAULT (datetime('now'))
+                );
+                CREATE TABLE IF NOT EXISTS archive_metadata (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL
+                );
+            ");
+
+            $meta_stmt = $arch_pdo->prepare("INSERT OR REPLACE INTO archive_metadata (meta_key, meta_value) VALUES (?, ?)");
+            $meta_stmt->execute(['is_read_only_archive', '1']);
+            $meta_stmt->execute(['archive_month', $year_month]);
+            $meta_stmt->execute(['domain', $base]);
+            $meta_stmt->execute(['created_at', date('Y-m-d H:i:s')]);
+
+            $ins = $arch_pdo->prepare("
+                INSERT OR REPLACE INTO incoming_messages (
+                    id, sender_name, sender_url, sender_host, sender_ip, subject, message_body,
+                    all_recipients, target_domain, recipient_user, is_read, is_sent_copy,
+                    is_external_broadcast, shared_with_group, revealed_at, received_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ");
+
+            $arch_pdo->beginTransaction();
+            $archived_ids = [];
+            foreach ($rows as $r) {
+                $ins->execute([
+                    (int)$r['id'],
+                    $r['sender_name'] ?? '',
+                    $r['sender_url'] ?? '',
+                    $r['sender_host'] ?? '',
+                    $r['sender_ip'] ?? '',
+                    $r['subject'] ?? '',
+                    $r['message_body'] ?? '',
+                    $r['all_recipients'] ?? null,
+                    $r['target_domain'] ?? '',
+                    $r['recipient_user'] ?? '',
+                    (int)($r['is_sent_copy'] ?? 0),
+                    (int)($r['is_external_broadcast'] ?? 0),
+                    (int)($r['shared_with_group'] ?? 0),
+                    $r['revealed_at'] ?? null,
+                    $r['received_at'] ?? date('Y-m-d H:i:s')
+                ]);
+                $archived_ids[] = (int)$r['id'];
+            }
+            $arch_pdo->commit();
+            $arch_pdo = null;
+            @chmod($file_path, 0440);
+
+            $reg = $pdo->prepare("
+                INSERT INTO archive_databases (domain, archive_month, filename, file_path, message_count, created_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(domain, archive_month) DO UPDATE SET
+                    filename = excluded.filename,
+                    file_path = excluded.file_path,
+                    message_count = excluded.message_count,
+                    created_at = datetime('now')
+            ");
+            $reg->execute([$base, $year_month, $filename, $file_path, count($archived_ids)]);
+
+            if ($prune_active && !empty($archived_ids)) {
+                $chunks = array_chunk($archived_ids, 200);
+                foreach ($chunks as $chunk) {
+                    $ph = implode(',', array_fill(0, count($chunk), '?'));
+                    $pdo->prepare("DELETE FROM incoming_messages WHERE id IN ({$ph})")->execute($chunk);
+                    $pdo->prepare("DELETE FROM message_reads WHERE message_id IN ({$ph})")->execute($chunk);
+                    $pdo->prepare("DELETE FROM message_rollups WHERE message_id IN ({$ph})")->execute($chunk);
+                    $pdo->prepare("DELETE FROM message_deletions WHERE message_id IN ({$ph})")->execute($chunk);
+                }
+            }
+
+            return [
+                'success'       => true,
+                'archive_month' => $year_month,
+                'filename'      => $filename,
+                'file_path'     => $file_path,
+                'message_count' => count($archived_ids),
+                'pruned'        => (bool)$prune_active
+            ];
+        } catch (Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+}
+
+if (!function_exists('get_archived_messages_for_month')) {
+    /**
+     * Read messages from a monthly read-only SQLite archive database.
+     * Returns newest-first, optionally filtered by tab_type (all|client|revealed|group) and folder.
+     */
+    function get_archived_messages_for_month($pdo, $domain, $year_month, $tab_type = 'all', $folder = null) {
+        if (!$pdo || !preg_match('/^\d{4}-\d{2}$/', (string)$year_month)) return [];
+        $archives = get_available_archive_databases($pdo, $domain);
+        $target_file = '';
+        foreach ($archives as $a) {
+            if (($a['archive_month'] ?? '') === $year_month) {
+                $target_file = $a['file_path'] ?? '';
+                break;
+            }
+        }
+        if ($target_file === '' || !file_exists($target_file) || !is_readable($target_file)) {
+            return [];
+        }
+
+        try {
+            $opts = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION];
+            if (defined('PDO::SQLITE_ATTR_OPEN_FLAGS') && defined('PDO::SQLITE_OPEN_READONLY')) {
+                $opts[PDO::SQLITE_ATTR_OPEN_FLAGS] = PDO::SQLITE_OPEN_READONLY;
+            }
+            $arch_pdo = new PDO("sqlite:" . $target_file, null, null, $opts);
+            $rows = $arch_pdo->query("SELECT * FROM incoming_messages ORDER BY received_at DESC, id DESC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $arch_pdo = null;
+
+            $dom = $domain ?: (function_exists('get_current_domain') ? get_current_domain() : 'localhost');
+            $base = strtolower(trim(preg_replace('/:[0-9]+$/', '', $dom)));
+            $curr_folder = strtolower(trim((string)($folder ?? '')));
+
+            $filtered = [];
             $seen_sigs = [];
             foreach ($rows as $r) {
+                $r_folder = strtolower(trim($r['recipient_user'] ?? ''));
+                if ($curr_folder !== '' && $r_folder !== $curr_folder && empty($r['shared_with_group'])) {
+                    continue;
+                }
+
+                $is_revealed = !empty($r['shared_with_group']);
+                $is_sent = !empty($r['is_sent_copy']);
+                if ($tab_type === 'revealed' && !$is_revealed) continue;
+                if ($tab_type === 'client' && ($is_revealed || $is_sent)) continue;
+                if ($tab_type === 'group' && !$is_revealed && !$is_sent) continue;
+
                 $clean_sender = strtolower(trim(function_exists('format_address_display') ? format_address_display($r['sender_url'] ?: $r['sender_host']) : ($r['sender_url'] ?: $r['sender_host'])));
                 $clean_subj = strtolower(trim(preg_replace('/^re:\s*/i', '', $r['subject'] ?? '')));
                 $clean_body = strtolower(trim($r['message_body'] ?? ''));
                 $time_window = !empty($r['received_at']) ? date('Y-m-d', strtotime($r['received_at'])) : date('Y-m-d');
-                $r_folder = strtolower(trim($r['recipient_user'] ?? ''));
                 $sig = md5($clean_sender . '||' . $clean_subj . '||' . $clean_body . '||' . $time_window . '||' . $r_folder);
-
                 if (isset($seen_sigs[$sig])) continue;
                 $seen_sigs[$sig] = true;
-                // Messages moved to the archive lose their Read/Unread information
+
                 unset($r['is_read']);
-                $deduped[] = $r;
+                $filtered[] = $r;
             }
-            return $deduped;
+            return $filtered;
         } catch (Exception $e) {
             return [];
         }

@@ -188,21 +188,22 @@ CREATE TABLE IF NOT EXISTS message_deletions (
 );
 
 -- ------------------------------------------------------------------------------
--- 9b. Table: message_archives
--- Tracks per-domain message archiving in immutable 20-letter pages.
--- Optimized for fixed pages (indexed by domain, tab_type, archive_page).
+-- 9b. Table: archive_databases
+-- Tracks per-domain monthly read-only SQLite archive files stored on the server.
+-- If an archive file is removed from server access, its record is pruned so
+-- hotletter.band no longer references it as available.
 -- ------------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS message_archives (
-    message_id INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS archive_databases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     domain TEXT NOT NULL,
-    tab_type TEXT NOT NULL DEFAULT 'client',
-    archive_page INTEGER NOT NULL DEFAULT 1,
-    archived_at TEXT DEFAULT (datetime('now')),
-    PRIMARY KEY (message_id, domain, tab_type)
+    archive_month TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    message_count INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(domain, archive_month)
 );
-CREATE INDEX IF NOT EXISTS idx_msg_archive_tab_page ON message_archives(domain, tab_type, archive_page);
-CREATE INDEX IF NOT EXISTS idx_msg_archive_page_lookup ON message_archives(domain, tab_type, archive_page, message_id);
-CREATE INDEX IF NOT EXISTS idx_msg_archive_msg_dom ON message_archives(message_id, domain);
+CREATE INDEX IF NOT EXISTS idx_archive_dbs_dom_month ON archive_databases(domain, archive_month DESC);
 
 -- ------------------------------------------------------------------------------
 -- 10. Table: push_disabled_sources

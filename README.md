@@ -29,9 +29,10 @@ Instead of requiring each client to maintain an isolated domain, the system oper
    - One client user can be granted permission to access the Main Contact Point's account.
    - Set from the server CLI via `set_client_admin -D <domain> -u <username>`.
    - The Client Administrator can switch into the Main Contact Point account directly from the web interface at `https://<domain>/hotletter/`.
-6. **Multi-Group Servers**:
-   - More than one group can fit on the same server.
-   - Each group has a separate installation on its own domain or subdomain, with its own web directory (e.g. `/var/www/html/hotletter`), dedicated database (`/var/lib/tricurse/contact/<domain>/contact.sqlite`), and configuration (`/etc/tricurse/<domain>/contact.conf`).
+6. **One Domain per Server/IP & Subdomain Deployments**:
+   - For simpler management, cleaner rate-limiting/fail2ban tracking, and reliable multi-recipient delivery, the recommended setup is **one domain (or subdomain) installation per hardware server / IP address**.
+   - Using a subdomain (for example, `jason.renais.bar` pointed via DNS to a separate server IP) lets a contact under `renais.bar` run their own independent `hotletter.band` installation and act as their own Main Contact Point while `renais.bar` runs separately on the main server.
+   - All remote availability checks and deliveries probe only `hotletter/index.php` inside the specified directory (e.g. `https://renais.bar/hotletter/index.php` or `https://jason.renais.bar/hotletter/index.php`).
 7. **External Main Contact Point Subscriptions & Broadcast Scopes**:
    - Clients and Main Contact Points can subscribe to an External Main Contact Point. Subscribing sends an automated registration request to that remote server over HTTPS.
    - When multiple clients on the same domain subscribe to an external hub, only **one copy** is transmitted across the wire to that domain in a single HTTP POST, softly fanning out into each subscriber folder's inbox upon arrival.
