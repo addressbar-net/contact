@@ -785,13 +785,9 @@ fi
 
 DETECTED_DOCROOT="${DETECTED_DOCROOT%/}"
 if [ -n "$DETECTED_DOCROOT" ]; then
-    if [[ "$DETECTED_DOCROOT" == */hotletter ]]; then
-        DEFAULT_TARGET_DIR="$DETECTED_DOCROOT"
-    else
-        DEFAULT_TARGET_DIR="${DETECTED_DOCROOT}/hotletter"
-    fi
+    DEFAULT_TARGET_DIR="${DETECTED_DOCROOT}/"
 else
-    DEFAULT_TARGET_DIR="/var/www/html/hotletter"
+    DEFAULT_TARGET_DIR="/var/www/html/"
 fi
 
 # Require target directory for installation
@@ -801,7 +797,7 @@ if [ -z "$WEBROOT" ]; then
     else
         echo ""
         echo -e "${BOLD}Target Directory Configuration:${RESET}"
-        echo "Specify the directory where the application will be installed (e.g. ${DEFAULT_TARGET_DIR} or hotletter/)."
+        echo "Specify the directory where hotletter/ will be created (e.g. ${DEFAULT_TARGET_DIR} or jason/)."
         echo "A hotletter/ directory will be created inside the specified directory (never overwriting your existing website)."
         read -r -p "Installation directory [${DEFAULT_TARGET_DIR}]: " INPUT_WEBROOT
         INPUT_WEBROOT="$(echo "$INPUT_WEBROOT" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -814,19 +810,15 @@ if [[ "$WEBROOT" != /* ]]; then
     CLEAN_REL="${WEBROOT#/}"
     CLEAN_REL="${CLEAN_REL%/}"
     if [ -n "$DETECTED_DOCROOT" ] && [ -d "$DETECTED_DOCROOT" ]; then
-        if [[ "$DETECTED_DOCROOT" == */hotletter ]] && [ "$CLEAN_REL" = "hotletter" ]; then
-            WEBROOT="$DETECTED_DOCROOT"
-        else
-            WEBROOT="${DETECTED_DOCROOT}/${CLEAN_REL}"
-        fi
+        WEBROOT="${DETECTED_DOCROOT}/${CLEAN_REL}"
     else
         WEBROOT="$(pwd)/${CLEAN_REL}"
     fi
 fi
 WEBROOT="$(realpath -m "$WEBROOT" 2>/dev/null || echo "$WEBROOT")"
 WEBROOT="${WEBROOT%/}"
-# Ensure hotletter/ is always used as the installation folder
-if [[ "$WEBROOT" != */hotletter ]]; then
+# Always create hotletter/ inside the specified directory
+if [ "${UPDATE_MODE:-false}" != true ]; then
     WEBROOT="${WEBROOT}/hotletter"
 fi
 
