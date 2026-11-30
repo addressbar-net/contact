@@ -734,27 +734,50 @@ if [ -z "$DOMAIN" ]; then
 fi
 DOMAIN="$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's|^https\?://||' -e 's|/.*$||')"
 
-# Detect document root / location of pre-existing website
+# Detect document root / location of pre-existing website for the entered DOMAIN
 DETECTED_DOCROOT=""
-if [ -d /etc/nginx ]; then
+if [ -d /etc/nginx ] && [ -n "$DOMAIN" ]; then
     for conf in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/sites-available/*; do
         [ -f "$conf" ] || continue
-        if [ -n "$DOMAIN" ] && grep -qi "server_name.*[[:space:]]${DOMAIN}" "$conf" 2>/dev/null; then
-            r="$(grep -E "^[[:space:]]*root[[:space:]]+" "$conf" 2>/dev/null | head -n1 | awk '{print $2}' | tr -d ';\"'\''')"
-            [ -n "$r" ] && [ -d "$r" ] && DETECTED_DOCROOT="$r" && break
+        r="$(awk -v dom="$DOMAIN" '
+            /^[[:space:]]*server[[:space:]]*\{/ { in_srv=1; depth=1; found=0; root_val=""; next }
+            in_srv {
+                n_open = gsub(/\{/, "{");
+                n_close = gsub(/\}/, "}");
+                if ($0 ~ /^[[:space:]]*server_name[[:space:]]+/) {
+                    line = $0;
+                    sub(/^[[:space:]]*server_name[[:space:]]+/, "", line);
+                    sub(/;.*/, "", line);
+                    n = split(line, toks, /[[:space:]]+/);
+                    for (i = 1; i <= n; i++) {
+                        if (tolower(toks[i]) == tolower(dom)) { found = 1; }
+                    }
+                }
+                if ($0 ~ /^[[:space:]]*root[[:space:]]+/) {
+                    rline = $0;
+                    sub(/^[[:space:]]*root[[:space:]]+/, "", rline);
+                    sub(/;.*/, "", rline);
+                    gsub(/["'\''[:space:]]/, "", rline);
+                    if (root_val == "") root_val = rline;
+                }
+                depth += n_open - n_close;
+                if (depth <= 0) {
+                    if (found && root_val != "") { print root_val; exit }
+                    in_srv = 0;
+                }
+            }
+        ' "$conf" 2>/dev/null)"
+        if [ -n "$r" ] && [ -d "$r" ]; then
+            DETECTED_DOCROOT="$r"
+            break
         fi
     done
-    if [ -z "$DETECTED_DOCROOT" ]; then
-        for conf in /etc/nginx/sites-enabled/* /etc/nginx/sites-available/default; do
-            [ -f "$conf" ] || continue
-            r="$(grep -E "^[[:space:]]*root[[:space:]]+" "$conf" 2>/dev/null | head -n1 | awk '{print $2}' | tr -d ';\"'\''')"
-            [ -n "$r" ] && [ -d "$r" ] && DETECTED_DOCROOT="$r" && break
-        done
-    fi
 fi
 if [ -z "$DETECTED_DOCROOT" ]; then
     if [ -n "$DOMAIN" ] && [ -d "/var/www/${DOMAIN}" ]; then
         DETECTED_DOCROOT="/var/www/${DOMAIN}"
+    elif [ -n "$DOMAIN" ] && [ -d "/tmp/html/${DOMAIN}" ]; then
+        DETECTED_DOCROOT="/tmp/html/${DOMAIN}"
     elif [ -d "/var/www/html" ]; then
         DETECTED_DOCROOT="/var/www/html"
     fi
@@ -762,7 +785,7 @@ fi
 
 DETECTED_DOCROOT="${DETECTED_DOCROOT%/}"
 if [ -n "$DETECTED_DOCROOT" ]; then
-    if [[ "$DETECTED_DOCROOT" == */hotletter ]] || [[ "$DETECTED_DOCROOT" == */contact ]]; then
+    if [[ "$DETECTED_DOCROOT" == */hotletter ]]; then
         DEFAULT_TARGET_DIR="$DETECTED_DOCROOT"
     else
         DEFAULT_TARGET_DIR="${DETECTED_DOCROOT}/hotletter"
@@ -778,8 +801,8 @@ if [ -z "$WEBROOT" ]; then
     else
         echo ""
         echo -e "${BOLD}Target Directory Configuration:${RESET}"
-        echo "Specify the directory where the application will be installed (e.g. ${DEFAULT_TARGET_DIR} or contact/)."
-        echo "The installation script writes files to this directory, never overwriting the index.php of your existing website."
+        echo "Specify the directory where the application will be installed (e.g. ${DEFAULT_TARGET_DIR} or hotletter/)."
+        echo "A hotletter/ directory will be created inside the specified directory (never overwriting your existing website)."
         read -r -p "Installation directory [${DEFAULT_TARGET_DIR}]: " INPUT_WEBROOT
         INPUT_WEBROOT="$(echo "$INPUT_WEBROOT" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
         WEBROOT="${INPUT_WEBROOT:-$DEFAULT_TARGET_DIR}"
@@ -791,17 +814,21 @@ if [[ "$WEBROOT" != /* ]]; then
     CLEAN_REL="${WEBROOT#/}"
     CLEAN_REL="${CLEAN_REL%/}"
     if [ -n "$DETECTED_DOCROOT" ] && [ -d "$DETECTED_DOCROOT" ]; then
-        if [[ "$DETECTED_DOCROOT" == */contact ]] && [ "$CLEAN_REL" = "contact" ]; then
+        if [[ "$DETECTED_DOCROOT" == */hotletter ]] && [ "$CLEAN_REL" = "hotletter" ]; then
             WEBROOT="$DETECTED_DOCROOT"
         else
-            WEBROOT="${DETECTED_DOCROOT}/${WEBROOT}"
+            WEBROOT="${DETECTED_DOCROOT}/${CLEAN_REL}"
         fi
     else
-        WEBROOT="$(pwd)/${WEBROOT}"
+        WEBROOT="$(pwd)/${CLEAN_REL}"
     fi
 fi
 WEBROOT="$(realpath -m "$WEBROOT" 2>/dev/null || echo "$WEBROOT")"
 WEBROOT="${WEBROOT%/}"
+# Ensure hotletter/ is always used as the installation folder
+if [[ "$WEBROOT" != */hotletter ]]; then
+    WEBROOT="${WEBROOT}/hotletter"
+fi
 
 validate_outside_webroot() {
     local target="$1"
