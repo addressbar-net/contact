@@ -2183,64 +2183,13 @@ if (!function_exists('get_single_domain_user')) {
 
 if (!function_exists('get_server_group_domains')) {
     /**
-     * Returns an array of normalized domain names that belong to the local server group.
-     * Includes main contact point(s), subscribed clients, registered user domains, and local installations.
+     * Returns an array of normalized domain names that belong to this local server.
+     * In the one-domain-per-server model, only the current host/domain belongs to the local server;
+     * external subscribed hubs (main_subscriptions / subscribed_to_main_domain) are remote.
      */
     function get_server_group_domains($pdo = null) {
-        if (!$pdo) {
-            $pdo = function_exists('get_db') ? get_db() : ($GLOBALS['pdo'] ?? null);
-        }
         $domains = [];
 
-        // 1. From main_subscriptions (both client_domain and main_domain)
-        if ($pdo) {
-            try {
-                $stmt = $pdo->query("SELECT client_domain FROM main_subscriptions UNION SELECT main_domain FROM main_subscriptions");
-                if ($stmt) {
-                    $rows = $stmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
-                    foreach ($rows as $r) {
-                        if ($r) $domains[] = $r;
-                    }
-                }
-            } catch (Exception $e) {}
-
-            // 2. From users table (domains registered on this server)
-            try {
-                $stmt = $pdo->query("SELECT DISTINCT domain FROM users WHERE domain IS NOT NULL AND domain != ''");
-                if ($stmt) {
-                    $rows = $stmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
-                    foreach ($rows as $r) {
-                        if ($r) $domains[] = $r;
-                    }
-                }
-            } catch (Exception $e) {}
-
-            // 3. From site_settings table (subscribed_to_main_domain or main domains)
-            try {
-                $stmt = $pdo->query("SELECT setting_value FROM site_settings WHERE setting_key LIKE '%subscribed_to_main_domain%' OR (setting_key LIKE '%server_role%' AND setting_value = 'main')");
-                if ($stmt) {
-                    $rows = $stmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
-                    foreach ($rows as $r) {
-                        if ($r) $domains[] = $r;
-                    }
-                }
-                $stmt2 = $pdo->query("SELECT setting_key FROM site_settings WHERE setting_key LIKE '%::server_role' OR setting_key LIKE '%::client_name'");
-                if ($stmt2) {
-                    while ($k = $stmt2->fetchColumn()) {
-                        $p = explode('::', $k);
-                        if (!empty($p[0])) $domains[] = $p[0];
-                    }
-                }
-            } catch (Exception $e) {}
-        }
-
-        // 4. Subscribed main domain from setting helper if available
-        if (function_exists('get_setting')) {
-            $main_sub = get_setting('subscribed_to_main_domain', '');
-            if (!empty($main_sub)) $domains[] = $main_sub;
-        }
-
-        // 5. Current host/domain (single domain per server)
         if (function_exists('get_current_domain')) {
             $cur = get_current_domain();
             if (!empty($cur)) $domains[] = $cur;
@@ -2342,21 +2291,10 @@ if (!function_exists('is_local_sender')) {
             return true;
         }
 
-        // 4. Check if /etc/tricurse has a registered configuration for this domain
-        if (file_exists("/etc/tricurse/{$sender_host}/contact.conf") || file_exists("/etc/tricurse/{$sender_host}.conf")) {
+        // 4. Only the current running domain is local in the one-domain-per-server model
+        $curr_dom = function_exists('get_current_domain') ? strtolower(trim(preg_replace('/:[0-9]+$/', '', get_current_domain()))) : '';
+        if ($curr_dom !== '' && $sender_host === $curr_dom) {
             return true;
-        }
-
-        // 5. Check if /etc/tricurse/installations.json lists this domain
-        if (file_exists('/etc/tricurse/installations.json')) {
-            $installs = @json_decode(@file_get_contents('/etc/tricurse/installations.json'), true);
-            if (is_array($installs)) {
-                foreach ($installs as $inst) {
-                    if (!empty($inst['domain']) && strtolower($inst['domain']) === $sender_host) {
-                        return true;
-                    }
-                }
-            }
         }
 
         return false;
