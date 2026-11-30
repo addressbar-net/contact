@@ -2074,6 +2074,27 @@ if (isset($_GET['action']) && $_GET['action'] === 'reset_password') {
 			<p><a href="<?= htmlspecialchars($_SERVER['SCRIPT_NAME']) ?>">&larr; Return to Sign In</a></p>
 		<?php endif; ?>
 	</div>
+<script>
+(function() {
+	var revealed = false;
+	function revealPage() {
+		if (revealed) return;
+		revealed = true;
+		requestAnimationFrame(function() {
+			document.documentElement.classList.remove('hl-loading');
+		});
+	}
+	window.addEventListener('load', function() {
+		if (document.fonts && document.fonts.ready) {
+			document.fonts.ready.then(revealPage, revealPage);
+		} else {
+			revealPage();
+		}
+	});
+	// Safety fallback so a stalled subresource never leaves the page hidden
+	setTimeout(revealPage, 1500);
+})();
+</script>
 </body>
 </html>
 	<?php
@@ -3681,7 +3702,15 @@ if (is_logged_in() && $pdo) {
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="<?php echo htmlspecialchars(preg_replace('/:[0-9]+$/', '', get_current_domain())); ?>">
 <link rel="apple-touch-icon" href="icon-192.png">
+<script>document.documentElement.classList.add('hl-loading');</script>
 <style>
+	html.hl-loading {
+		background-color: #0c0907;
+	}
+	html.hl-loading body {
+		visibility: hidden;
+		opacity: 0;
+	}
 	:root {
 		/* Theme: novy.band — Royal Scriptorium, Mahogany Spindles & Illuminated Gold Codex */
 		--scriptorium-void: #0c0907;
@@ -7699,5 +7728,26 @@ action=inter_site_mail
 	</div>
 </div>
 
+<script>
+(function() {
+	var revealed = false;
+	function revealPage() {
+		if (revealed) return;
+		revealed = true;
+		requestAnimationFrame(function() {
+			document.documentElement.classList.remove('hl-loading');
+		});
+	}
+	window.addEventListener('load', function() {
+		if (document.fonts && document.fonts.ready) {
+			document.fonts.ready.then(revealPage, revealPage);
+		} else {
+			revealPage();
+		}
+	});
+	// Safety fallback so a stalled subresource never leaves the page hidden
+	setTimeout(revealPage, 1500);
+})();
+</script>
 </body>
 </html>
