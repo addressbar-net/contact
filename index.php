@@ -3693,6 +3693,7 @@ if (is_logged_in() && $pdo) {
 		--gold-glow: rgba(245, 197, 66, 0.35);
 		--crimson-seal: #6e1a14;
 		--crimson-border: #d4af37;
+		--crown-ivory: #fffbeb;
 
 		--furnace-core: #0c0907;         /* Deep scriptorium void background */
 		--chassis-iron: #17120c;         /* Mahogany binding & console casing */
@@ -3714,10 +3715,16 @@ if (is_logged_in() && $pdo) {
 		--mac-gray: #e8dcc8;
 	}
 
-	/* Universal Single Font Size: 12pt */
+	/* Universal Single Font Size: 12pt — novy.band Royal Scriptorium Serif */
 	*, *::before, *::after,
 	html, body, div, span, p, a, button, input, select, textarea,
-	h1, h2, h3, h4, h5, h6, table, th, td, label, code, pre, ol, ul, li {
+	h1, h2, h3, h4, h5, h6, table, th, td, label, ol, ul, li {
+		font-size: 12pt !important;
+		line-height: 1.45;
+		box-sizing: border-box;
+		font-family: "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+	}
+	code, pre {
 		font-size: 12pt !important;
 		line-height: 1.45;
 		box-sizing: border-box;
@@ -3737,36 +3744,39 @@ if (is_logged_in() && $pdo) {
 
 	body { 
 		margin: 0; 
-		padding: 12px; 
+		padding: 16px; 
 		min-height: 100vh;
-		background-color: var(--furnace-core);
-		color: var(--filament-amber);
+		background-color: var(--scriptorium-void);
+		color: var(--vellum-cream);
+		/* Illuminated manuscript grid & warm candlelight vignette (shed/novy.band) */
 		background-image: 
-			radial-gradient(circle at 50% 15%, rgba(55, 38, 20, 0.45) 0%, rgba(12, 9, 7, 0.98) 100%),
-			linear-gradient(rgba(92, 69, 36, 0.12) 1px, transparent 1px),
-			linear-gradient(90deg, rgba(92, 69, 36, 0.12) 1px, transparent 1px);
-		background-size: auto, 24px 24px, 24px 24px;
+			linear-gradient(0deg, rgba(212, 175, 55, 0.06) 1px, transparent 1px),
+			linear-gradient(90deg, rgba(212, 175, 55, 0.06) 1px, transparent 1px),
+			radial-gradient(ellipse at 50% 0%, rgba(92, 69, 36, 0.38) 0%, var(--scriptorium-void) 75%);
+		background-size: 28px 28px, 28px 28px, 100% 100%;
 	}
 
 	a {
-		color: var(--hot-letter-orange);
-		text-decoration: underline;
+		color: var(--illuminated-gold);
+		text-decoration: none;
 		font-weight: bold;
-		transition: color 0.15s, background-color 0.15s;
+		letter-spacing: 0.4px;
+		transition: color 0.15s ease, text-shadow 0.15s ease;
 	}
 	a:hover {
-		color: var(--incandescent-white);
-		background-color: rgba(255, 92, 38, 0.2);
+		color: var(--crown-ivory);
+		text-shadow: 0 0 8px var(--illuminated-gold), 0 0 16px var(--gold-glow);
 	}
 
 	#directoryPath {
-		color: var(--filament-amber);
-		padding: 10px 14px;
+		color: var(--illuminated-gold);
+		padding: 10px 16px;
 		margin: 0 0 14px 0;
 		font-weight: bold;
-		background-color: var(--chassis-iron);
-		border: 2px solid var(--brass-stamped);
-		box-shadow: 0 4px 12px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 179, 71, 0.15);
+		background-color: var(--mahogany-binding);
+		border: 2px solid var(--gilded-filigree);
+		border-left: 6px solid var(--illuminated-gold);
+		box-shadow: 0 4px 14px rgba(0, 0, 0, 0.75);
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
@@ -3839,31 +3849,45 @@ if (is_logged_in() && $pdo) {
 		color: var(--incandescent-white) !important;
 	}
 
-	/* Heavy Cast-Iron Panels and Windows */
+	/* Royal Codex Spine & Wax-Seal Titlebars (shed/novy.band) */
 	.upload-panel {
-		background-color: var(--chassis-iron);
-		border: 2px solid var(--brass-stamped);
-		box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 92, 38, 0.15);
+		background-color: var(--mahogany-binding);
+		border: 2px solid var(--gilded-filigree);
+		box-shadow: 0 8px 28px rgba(0, 0, 0, 0.8), inset 0 0 24px rgba(12, 9, 7, 0.85);
 		margin: 0 0 16px 0;
 		padding: 0;
 		border-radius: 2px;
 	}
 	.upload-header {
-		background: var(--on-air-crimson);
+		background: repeating-linear-gradient(
+			0deg,
+			var(--crimson-seal),
+			var(--crimson-seal) 2px,
+			#3d0e0a 2px,
+			#3d0e0a 4px
+		);
 		padding: 8px 12px;
-		border-bottom: 2px solid var(--brass-stamped);
+		border-bottom: 2px solid var(--crimson-border);
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		box-shadow: inset 0 1px 0 rgba(255, 244, 230, 0.2), 0 2px 6px rgba(0, 0, 0, 0.5);
+		box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.75);
 	}
 	.upload-header-title {
-		background: transparent;
-		color: var(--incandescent-white);
+		background-color: var(--mahogany-binding);
+		color: var(--crown-ivory);
+		padding: 3px 14px;
 		font-weight: bold;
+		border: 1px solid var(--crimson-border);
 		letter-spacing: 1.5px;
 		text-transform: uppercase;
-		text-shadow: 0 0 6px rgba(255, 244, 230, 0.4);
+		box-shadow: 0 0 12px var(--gold-glow);
+	}
+	.upload-header-title::before {
+		content: "🎀 ";
+	}
+	.upload-header-title::after {
+		content: " 🎀";
 	}
 	.upload-close-box {
 		width: 22px;
@@ -6094,7 +6118,7 @@ if (!empty($_SESSION['mail_feedback'])) {
 	}
 
 	echo "<div id='directoryPath'>";
-	echo "  <div>addr.bar Federated Correspondence Desktop: <strong>" . htmlspecialchars($host_domain) . "</strong>" . (!empty($client_name) ? " &mdash; <span style='color:var(--filament-amber); font-weight:bold;'>" . htmlspecialchars($client_name) . "</span>" : "") . ($is_client_site && !empty($main_contact_clean) ? " <span style='font-size:11px; opacity:0.85; margin-left:6px;'>[ Main Contact: <code>" . htmlspecialchars($main_contact_clean) . "</code>" . (!empty($main_contact_name) ? " (" . htmlspecialchars($main_contact_name) . ")" : "") . " ]</span>" : "") . "</div>";
+	echo "  <div>🎀 hotletter.band: <strong>" . htmlspecialchars($host_domain) . "</strong>" . (!empty($client_name) ? " &mdash; <span style='color:var(--crown-ivory); font-weight:bold;'>" . htmlspecialchars($client_name) . "</span>" : "") . ($is_client_site && !empty($main_contact_clean) ? " <span style='font-size:11px; opacity:0.85; margin-left:6px;'>[ Main Contact: <code>" . htmlspecialchars($main_contact_clean) . "</code>" . (!empty($main_contact_name) ? " (" . htmlspecialchars($main_contact_name) . ")" : "") . " ]</span>" : "") . "</div>";
 	echo "  <div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>";
 	if ($unread_count > 0) {
 		echo "    <a href='index.php?tab=letters' class='status-badge status-badge-active' style='text-decoration:none;'>📥 {$unread_count} Unread</a>";
