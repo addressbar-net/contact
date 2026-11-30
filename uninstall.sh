@@ -192,6 +192,7 @@ PACKAGE_FILES=(
     "merge_databases.php"
     "wipe_database.php"
     "remove_client.php"
+    "archive_month.php"
 )
 
 # CLI utilities
@@ -202,6 +203,7 @@ CLI_NAMES=(
     "set_user_password"
     "create_user"
     "set_password"
+    "archive_month"
     "contact_list"
     "contact_update_all"
     "remove_client"
@@ -601,6 +603,15 @@ if [ -n "$TARGET_DOMAIN" ]; then
         fi
     fi
 
+    # Remove domain-specific archive_month cronjob if present
+    if [ "$DRY_RUN" = false ] && command -v crontab >/dev/null 2>&1; then
+        EXISTING_CRON=$(crontab -l 2>/dev/null || true)
+        if echo "$EXISTING_CRON" | grep -Fq "archive_month" && echo "$EXISTING_CRON" | grep -Fq "$TARGET_DOMAIN"; then
+            echo "$EXISTING_CRON" | grep -Fv "$TARGET_DOMAIN" | crontab - 2>/dev/null && \
+                echo "  ✓ Removed monthly archive cronjob for ${TARGET_DOMAIN}" || true
+        fi
+    fi
+
     echo -e "\n${BOLD}${GREEN}=================================================================="
     if [ "$DRY_RUN" = true ]; then
         echo "    DRY-RUN COMPLETE: No files were removed.                      "
@@ -708,6 +719,14 @@ for bdir in "${BIN_DIRS[@]}"; do
         done
     fi
 done
+
+if [ "$DRY_RUN" = false ] && command -v crontab >/dev/null 2>&1; then
+    EXISTING_CRON=$(crontab -l 2>/dev/null || true)
+    if echo "$EXISTING_CRON" | grep -Fq "archive_month"; then
+        echo "$EXISTING_CRON" | grep -Fv "archive_month" | crontab - 2>/dev/null && \
+            echo "  ✓ Removed monthly archive_month cronjob(s)" || true
+    fi
+fi
 
 # ------------------------------------------------------------------------------
 # STEP 3: CLEAN WEBROOT FILES & SYMLINKS
