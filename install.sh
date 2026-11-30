@@ -1070,9 +1070,7 @@ fi
 DEFAULT_GROUP_DB="${DEFAULT_GROUP_MESSAGES_DIR}/contact.sqlite"
 
 echo ""
-echo -e "${BOLD}Database Configuration (Per-Domain Group Installation):${RESET}"
-echo "Instead of per-domain clients, this server hosts per-domain groups."
-echo "More than one group can fit on the same server, with each group having a separate installation."
+echo -e "${BOLD}Database Configuration (Per-Server Group Installation):${RESET}"
 
 if [ -z "$DB_PATH" ]; then
     if [ "$NON_INTERACTIVE" = true ]; then
