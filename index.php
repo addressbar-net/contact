@@ -4907,22 +4907,23 @@ function urlB64ToUint8Array(base64String) {
 	return outputArray;
 }
 
+var isClientLoggedIn = <?php echo is_logged_in() ? 'true' : 'false'; ?>;
 var deferredInstallPrompt = null;
 window.addEventListener('beforeinstallprompt', function(e) {
+	if (!isClientLoggedIn) return;
 	e.preventDefault();
 	deferredInstallPrompt = e;
 	var b1 = $('pwaInstallBtn'); if (b1) b1.style.display = 'inline-flex';
-	var b2 = $('pwaInstallBtnPublic'); if (b2) b2.style.display = 'inline-flex';
 	var b3 = $('pwaInstallBtnSettings'); if (b3) b3.style.display = 'inline-flex';
 });
 
 function installPWA() {
+	if (!isClientLoggedIn) return;
 	if (deferredInstallPrompt) {
 		deferredInstallPrompt.prompt();
 		deferredInstallPrompt.userChoice.then(function(choiceResult) {
 			if (choiceResult.outcome === 'accepted') {
 				var b1 = $('pwaInstallBtn'); if (b1) b1.style.display = 'none';
-				var b2 = $('pwaInstallBtnPublic'); if (b2) b2.style.display = 'none';
 				var b3 = $('pwaInstallBtnSettings'); if (b3) b3.style.display = 'none';
 			}
 			deferredInstallPrompt = null;
@@ -4931,8 +4932,6 @@ function installPWA() {
 		alert("To install addr.bar Desktop app:\n\n• On Desktop (Chrome/Edge): Click the Install icon in the browser address bar.\n• On iOS (Safari): Tap the Share button, then tap 'Add to Home Screen'.\n• On Android: Tap Menu (⋮) and tap 'Install app' or 'Add to Home screen'.");
 	}
 }
-
-var isClientLoggedIn = <?php echo is_logged_in() ? 'true' : 'false'; ?>;
 var swRegistration = null;
 
 function isInstalledApp() {
@@ -5937,7 +5936,6 @@ if (!empty($_SESSION['mail_feedback'])) {
 <div id="directoryPath">
 	<span>addr.bar System Desktop: Federated Contact &amp; Mail Gateway (<?php echo htmlspecialchars($current_domain); ?><?php echo !empty($current_client_name) ? ' &mdash; <span style="color:var(--filament-amber); font-weight:bold;">' . htmlspecialchars($current_client_name) . '</span>' : ''; ?>)</span>
 	<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-		<button type="button" id="pwaInstallBtnPublic" class="mac-btn" style="display:none; padding:3px 8px;" onclick="installPWA()">[ 📲 Install App ]</button>
 		<span class="status-badge <?php echo $comms_enabled ? 'status-badge-active' : ''; ?>">
 			<?php echo $comms_enabled ? '● COMMUNICATIONS ACTIVE' : '○ COMMUNICATIONS DISABLED'; ?>
 		</span>
