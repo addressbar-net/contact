@@ -2081,7 +2081,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'reset_password') {
 		if (revealed) return;
 		revealed = true;
 		requestAnimationFrame(function() {
-			document.documentElement.classList.remove('hl-loading');
+			requestAnimationFrame(function() {
+				document.documentElement.classList.remove('hl-loading');
+			});
 		});
 	}
 	window.addEventListener('load', function() {
@@ -3708,8 +3710,12 @@ if (is_logged_in() && $pdo) {
 		background-color: #0c0907;
 	}
 	html.hl-loading body {
-		visibility: hidden;
 		opacity: 0;
+		pointer-events: none;
+	}
+	body {
+		opacity: 1;
+		transition: opacity 0.16s ease-out;
 	}
 	:root {
 		/* Theme: novy.band — Royal Scriptorium, Mahogany Spindles & Illuminated Gold Codex */
@@ -7735,7 +7741,9 @@ action=inter_site_mail
 		if (revealed) return;
 		revealed = true;
 		requestAnimationFrame(function() {
-			document.documentElement.classList.remove('hl-loading');
+			requestAnimationFrame(function() {
+				document.documentElement.classList.remove('hl-loading');
+			});
 		});
 	}
 	window.addEventListener('load', function() {
