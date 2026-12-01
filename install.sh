@@ -568,7 +568,7 @@ if [ "$UPDATE_ALL" = true ]; then
             }
 
             // Copy public application files
-            $webFiles = ["index.php", "db.php", "auth.php", "signup.html", "sw.js", "icon-192.png", "icon-512.png"];
+            $webFiles = ["index.php", "db.php", "auth.php", "signup.html", "sw.js", "icon-192.png"];
             foreach ($webFiles as $f) {
                 $src = $appSrc . "/" . $f;
                 $dst = $webroot . "/" . $f;
@@ -577,8 +577,8 @@ if [ "$UPDATE_ALL" = true ]; then
                 }
             }
 
-            // Purge CLI tools, installers, and exposed databases from webroot
-            $purgeFiles = ["set_client_admin.php", "update_client_name.php", "update_password.php", "set_password.php", "set_user_password.php", "create_user.php", "archive_month.php", "contact_list.php", "contact_update_all.php", "merge_databases.php", "install.sh", "schema.sql", "INSTALL.md", "README.md", "contact.sqlite"];
+            // Purge CLI tools, installers, legacy PWA manifests, and exposed databases from webroot
+            $purgeFiles = ["set_client_admin.php", "update_client_name.php", "update_password.php", "set_password.php", "set_user_password.php", "create_user.php", "archive_month.php", "contact_list.php", "contact_update_all.php", "merge_databases.php", "install.sh", "schema.sql", "INSTALL.md", "README.md", "contact.sqlite", "manifest.json", "icon-512.png"];
             foreach ($purgeFiles as $pf) {
                 $tgt = $webroot . "/" . $pf;
                 if (file_exists($tgt)) {
@@ -592,30 +592,6 @@ if [ "$UPDATE_ALL" = true ]; then
                 $subTo = $inst["subscribed_to"] ?? "";
                 $dbConfigContent = "<?php\n// addr.bar Database & Persistent Message Storage Configuration\n\$messages_dir = " . var_export($messagesDir, true) . ";\n\$data_dir     = " . var_export($messagesDir, true) . ";\n\$sqlite_path  = " . var_export($dbPath, true) . ";\n\$db_path      = \$sqlite_path;\n\$server_role  = " . var_export($role, true) . ";\n\$subscribed_to = " . var_export($subTo, true) . ";\n";
                 @file_put_contents($webroot . "/db_config.php", $dbConfigContent);
-            }
-
-            // Maintain PWA manifest.json
-            $manifestFile = $webroot . "/manifest.json";
-            if (!file_exists($manifestFile)) {
-                $dirName = basename($webroot);
-                $displayName = $dom . ($dirName !== "/" ? " ({$dirName})" : "");
-                $manifestData = [
-                    "name" => $displayName,
-                    "short_name" => $dom,
-                    "description" => "Federated Messaging Desktop for " . $dom,
-                    "id" => "/" . ltrim($dirName, "/") . "/",
-                    "start_url" => "index.php",
-                    "scope" => "./",
-                    "display" => "standalone",
-                    "orientation" => "any",
-                    "background_color" => "#ffffff",
-                    "theme_color" => "#000000",
-                    "icons" => [
-                        ["src" => "icon-192.png", "sizes" => "192x192", "type" => "image/png", "purpose" => "any maskable"],
-                        ["src" => "icon-512.png", "sizes" => "512x512", "type" => "image/png", "purpose" => "any maskable"]
-                    ]
-                ];
-                @file_put_contents($manifestFile, json_encode($manifestData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
             }
 
             // Safe database migration preserving push notification subscriptions & VAPID keys
@@ -1288,41 +1264,9 @@ APP_DIR_LABEL="$(basename "$WEBROOT")"
 [ "$APP_DIR_LABEL" = "/" ] && APP_DIR_LABEL=""
 APP_DISPLAY_NAME="${DOMAIN}${APP_DIR_LABEL:+ (${APP_DIR_LABEL})}"
 
-# Copy Service Worker & PWA icon assets
+# Copy Service Worker & Push Notification icon asset
 cp -p "${APP_SRC}/sw.js" "${WEBROOT}/sw.js" 2>/dev/null || true
 cp -p "${APP_SRC}/icon-192.png" "${WEBROOT}/icon-192.png" 2>/dev/null || true
-cp -p "${APP_SRC}/icon-512.png" "${WEBROOT}/icon-512.png" 2>/dev/null || true
-
-# Generate site-specific manifest.json locked to the target domain and directory
-cat > "${WEBROOT}/manifest.json" << EOF
-{
-  "name": "${APP_DISPLAY_NAME}",
-  "short_name": "${DOMAIN}",
-  "description": "Federated Messaging Desktop for ${DOMAIN}",
-  "id": "${APP_SCOPE}",
-  "start_url": "index.php",
-  "scope": "./",
-  "display": "standalone",
-  "orientation": "any",
-  "background_color": "#ffffff",
-  "theme_color": "#000000",
-  "icons": [
-    {
-      "src": "icon-192.png",
-      "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any maskable"
-    },
-    {
-      "src": "icon-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
-    }
-  ]
-}
-EOF
-chmod 644 "${WEBROOT}/manifest.json" 2>/dev/null || true
 
 # Generate local db_config.php in WEBROOT connecting front-end to MESSAGES_DIR on disk
 cat > "${WEBROOT}/db_config.php" << EOF

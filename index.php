@@ -2014,15 +2014,16 @@ if (isset($_GET['action']) && $_GET['action'] === 'reset_password') {
 			});
 		});
 	}
-	window.addEventListener('load', function() {
+	document.addEventListener('DOMContentLoaded', function() {
 		if (document.fonts && document.fonts.ready) {
 			document.fonts.ready.then(revealPage, revealPage);
 		} else {
 			revealPage();
 		}
 	});
+	window.addEventListener('load', revealPage);
 	// Safety fallback so a stalled subresource never leaves the page hidden
-	setTimeout(revealPage, 1500);
+	setTimeout(revealPage, 400);
 })();
 </script>
 </body>
@@ -3626,20 +3627,23 @@ if (is_logged_in() && $pdo) {
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow, nosnippet">
 <title><?php echo ($unread_count > 0 ? "({$unread_count}) " : ""); ?>addr.bar Desktop — Federated Contact &amp; Mail</title>
-<link rel="manifest" href="index.php?action=manifest">
+<?php
+$doc_script_dir = !empty($_SERVER['SCRIPT_FILENAME']) ? dirname($_SERVER['SCRIPT_FILENAME']) : __DIR__;
+$has_local_sw   = file_exists($doc_script_dir . '/sw.js');
+?>
 <meta name="theme-color" content="#0d0b0a">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="<?php echo htmlspecialchars(preg_replace('/:[0-9]+$/', '', get_current_domain())); ?>">
-<link rel="apple-touch-icon" href="icon-192.png">
 <script>document.documentElement.classList.add('hl-loading');</script>
 <style>
+	@keyframes hlSafetyReveal {
+		to { opacity: 1; pointer-events: auto; }
+	}
 	html.hl-loading {
 		background-color: #0c0907;
 	}
 	html.hl-loading body {
 		opacity: 0;
 		pointer-events: none;
+		animation: hlSafetyReveal 0.16s ease-out 0.45s forwards;
 	}
 	body {
 		opacity: 1;
@@ -4836,30 +4840,6 @@ function urlB64ToUint8Array(base64String) {
 }
 
 var isClientLoggedIn = <?php echo is_logged_in() ? 'true' : 'false'; ?>;
-var deferredInstallPrompt = null;
-window.addEventListener('beforeinstallprompt', function(e) {
-	if (!isClientLoggedIn) return;
-	e.preventDefault();
-	deferredInstallPrompt = e;
-	var b1 = $('pwaInstallBtn'); if (b1) b1.style.display = 'inline-flex';
-	var b3 = $('pwaInstallBtnSettings'); if (b3) b3.style.display = 'inline-flex';
-});
-
-function installPWA() {
-	if (!isClientLoggedIn) return;
-	if (deferredInstallPrompt) {
-		deferredInstallPrompt.prompt();
-		deferredInstallPrompt.userChoice.then(function(choiceResult) {
-			if (choiceResult.outcome === 'accepted') {
-				var b1 = $('pwaInstallBtn'); if (b1) b1.style.display = 'none';
-				var b3 = $('pwaInstallBtnSettings'); if (b3) b3.style.display = 'none';
-			}
-			deferredInstallPrompt = null;
-		});
-	} else {
-		alert("To install addr.bar Desktop app:\n\n• On Desktop (Chrome/Edge): Click the Install icon in the browser address bar.\n• On iOS (Safari): Tap the Share button, then tap 'Add to Home Screen'.\n• On Android: Tap Menu (⋮) and tap 'Install app' or 'Add to Home screen'.");
-	}
-}
 var swRegistration = null;
 
 function isInstalledApp() {
@@ -4870,6 +4850,7 @@ function isInstalledApp() {
 	       document.referrer.includes('android-app://');
 }
 
+<?php if (!empty($has_local_sw)): ?>
 if ('serviceWorker' in navigator && 'PushManager' in window) {
 	window.addEventListener('load', function() {
 		navigator.serviceWorker.register('sw.js')
@@ -4882,6 +4863,7 @@ if ('serviceWorker' in navigator && 'PushManager' in window) {
 			});
 	});
 }
+<?php endif; ?>
 
 function checkPwaFirstLaunchAndPush() {
 	if (!swRegistration) return;
@@ -6084,7 +6066,6 @@ if (!empty($_SESSION['mail_feedback'])) {
 	if ($unread_count > 0) {
 		echo "    <a href='index.php?tab=letters' class='status-badge status-badge-active' style='text-decoration:none;'>📥 {$unread_count} Unread</a>";
 	}
-	echo "    <button type='button' id='pwaInstallBtn' class='mac-btn' style='display:none; padding:3px 8px;' onclick='installPWA()'>[ 📲 Install App ]</button>";
 	echo "    <button type='button' id='pushNotifyBtn' class='mac-btn' style='padding:3px 8px;' onclick='togglePushSubscription()'>[ 🔔 Push Notifications ]</button>";
 	if ($is_switched_to_main) {
 		echo "    <span>[ 🛡️ Main Contact Point (via <strong>" . htmlspecialchars($_SESSION['switched_from_client_admin']) . "</strong>) ]</span>";
@@ -6863,9 +6844,6 @@ if (!empty($_SESSION['mail_feedback'])) {
 		echo "        </button>";
 		echo "        <button type='button' class='mac-btn' onclick='sendTestPushNotification()'>";
 		echo "          [ 🚀 Send Test Notification ]";
-		echo "        </button>";
-		echo "        <button type='button' id='pwaInstallBtnSettings' class='mac-btn' style='display:none;' onclick='installPWA()'>";
-		echo "          [ 📲 Install addr.bar App ]";
 		echo "        </button>";
 		echo "        <form action='index.php' method='POST' style='margin:0;'>";
 		echo "          <input type='hidden' name='action' value='toggle_push_notifications'>";
@@ -7672,15 +7650,16 @@ action=inter_site_mail
 			});
 		});
 	}
-	window.addEventListener('load', function() {
+	document.addEventListener('DOMContentLoaded', function() {
 		if (document.fonts && document.fonts.ready) {
 			document.fonts.ready.then(revealPage, revealPage);
 		} else {
 			revealPage();
 		}
 	});
+	window.addEventListener('load', revealPage);
 	// Safety fallback so a stalled subresource never leaves the page hidden
-	setTimeout(revealPage, 1500);
+	setTimeout(revealPage, 400);
 })();
 </script>
 </body>
