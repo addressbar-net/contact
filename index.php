@@ -464,8 +464,10 @@ if (!function_exists('get_current_domain')) {
 			}
 		}
 
-		// 6. Check installations registry (/etc/tricurse/installations.json)
+		// 6. Check installation registry (/etc/tricurse/installation.json)
 		$reg_files = [
+			'/etc/tricurse/installation.json',
+			(getenv('HOME') ?: '') . '/.local/share/tricurse/installation.json',
 			'/etc/tricurse/installations.json',
 			(getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
 		];
@@ -473,26 +475,35 @@ if (!function_exists('get_current_domain')) {
 			if ($rf !== '' && file_exists($rf) && is_readable($rf)) {
 				$data = @json_decode(@file_get_contents($rf), true);
 				if (is_array($data) && !empty($data)) {
+					$items = isset($data['domain']) ? [$data] : $data;
 					$cwd = getcwd();
-					// Match current working directory or script directory against webroot
-					foreach ($data as $inst) {
+					// Match current working directory or script directory against webroot or client_directories
+					foreach ($items as $inst) {
+						if (!is_array($inst)) continue;
 						if (!empty($inst['domain'])) {
 							$wr = $inst['webroot'] ?? '';
 							if (($cwd && $wr && strpos($cwd, $wr) === 0) || ($wr && defined('__DIR__') && strpos(__DIR__, $wr) === 0)) {
 								return strtolower(trim($inst['domain']));
 							}
+							if (!empty($inst['client_directories']) && is_array($inst['client_directories'])) {
+								foreach ($inst['client_directories'] as $cDir) {
+									if ($cDir && (($cwd && strpos($cwd, $cDir) === 0) || (defined('__DIR__') && strpos(__DIR__, $cDir) === 0))) {
+										return strtolower(trim($inst['domain']));
+									}
+								}
+							}
 						}
 					}
 					// Match main contact point role
-					foreach ($data as $inst) {
-						if (!empty($inst['domain']) && ($inst['role'] ?? '') === 'main') {
+					foreach ($items as $inst) {
+						if (is_array($inst) && !empty($inst['domain']) && ($inst['role'] ?? '') === 'main') {
 							return strtolower(trim($inst['domain']));
 						}
 					}
 					// If only one installation is registered
-					if (count($data) === 1) {
-						$first = reset($data);
-						if (!empty($first['domain'])) {
+					if (count($items) === 1) {
+						$first = reset($items);
+						if (is_array($first) && !empty($first['domain'])) {
 							return strtolower(trim($first['domain']));
 						}
 					}
@@ -1557,8 +1568,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
 	$current_domain = get_current_domain();
 	$curr_host = strtolower(trim(preg_replace('/:[0-9]+$/', '', parse_url('https://' . ltrim($current_domain, '/'), PHP_URL_HOST) ?: $current_domain)));
 
-	// Parse local recipient user folders for this domain
+	// Parse local recipient user folders for this domain (plus folder detected from script location)
 	$local_users = [];
+	$path_recipient_folder = function_exists('detect_client_folder_from_path') ? detect_client_folder_from_path(__DIR__) : '';
+	if ($path_recipient_folder !== '') {
+		$local_users[] = $path_recipient_folder;
+	}
 	if ($recipient_users !== '') {
 		$u_parts = preg_split('/[;,]+/', $recipient_users);
 		foreach ($u_parts as $up) {
@@ -1800,7 +1815,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 		exit;
 	}
 
+	$path_folder = function_exists('detect_client_folder_from_path') ? detect_client_folder_from_path(__DIR__) : '';
 	$username_input = trim($_POST['username'] ?? '');
+	if ($username_input === '' && $path_folder !== '') {
+		$username_input = $path_folder;
+	}
 	$password_input = trim($_POST['password'] ?? '');
 
 	$user = authenticate_user($username_input, $password_input);
@@ -1811,6 +1830,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 			'domain'   => $current_domain,
 			'username' => $user['username']
 		];
+		if ($path_folder !== '') {
+			$_SESSION['auth_folder'] = $path_folder;
+		}
 
 		// Generate session token and set cookies (matching auth.php and signup.html)
 		$session_token = bin2hex(random_bytes(32));
@@ -3534,7 +3556,8 @@ if (!$is_client_site && !empty($sub_to_main) && strcasecmp($sub_to_main, $curren
 	$is_client_site = true;
 }
 
-$curr_folder = trim($_GET['folder'] ?? ($_POST['folder'] ?? ($_SESSION['auth_folder'] ?? '')));
+$path_folder = function_exists('detect_client_folder_from_path') ? detect_client_folder_from_path(__DIR__) : '';
+$curr_folder = ($path_folder !== '') ? $path_folder : trim($_GET['folder'] ?? ($_POST['folder'] ?? ($_SESSION['auth_folder'] ?? '')));
 $is_acting_as_folder = (!empty($curr_folder) && $curr_folder !== 'root' && $curr_folder !== 'main');
 $is_main_point = ($server_role === 'main' && !$is_client_site && !$is_acting_as_folder);
 
@@ -3582,7 +3605,6 @@ $archived_total_count = 0;
 
 if (is_logged_in() && $pdo) {
 	try {
-		$curr_folder = trim($_GET['folder'] ?? '');
 		$client_letters = function_exists('get_inbox_messages_for_domain') ? get_inbox_messages_for_domain($pdo, $current_domain, 20, 'client', $curr_folder) : [];
 		$revealed_letters = function_exists('get_inbox_messages_for_domain') ? get_inbox_messages_for_domain($pdo, $current_domain, 20, 'revealed', $curr_folder) : [];
 		$group_letters = function_exists('get_inbox_messages_for_domain') ? get_inbox_messages_for_domain($pdo, $current_domain, 20, 'group', $curr_folder) : [];
@@ -5857,7 +5879,8 @@ if (!empty($_SESSION['mail_feedback'])) {
 	<div class="upload-panel">
 		<div class="upload-header">
 			<?php
-				$target_folder = trim($_GET['folder'] ?? ($_GET['user'] ?? ''));
+				$path_login_folder = function_exists('detect_client_folder_from_path') ? detect_client_folder_from_path(__DIR__) : '';
+				$target_folder = ($path_login_folder !== '') ? $path_login_folder : trim($_GET['folder'] ?? ($_GET['user'] ?? ''));
 				$domain_user = get_single_domain_user($current_domain);
 				$login_target_user = ($target_folder !== '') ? $target_folder : ($domain_user['username'] ?? 'admin');
 				$is_specific_folder = ($target_folder !== '');

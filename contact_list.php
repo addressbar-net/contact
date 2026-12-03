@@ -8,6 +8,8 @@
 $registry_files = array_filter([
     getenv('REG_FILE') ?: '',
     getenv('TRICURSE_REGISTRY') ?: '',
+    '/etc/tricurse/installation.json',
+    getenv('HOME') ? (getenv('HOME') . '/.local/share/tricurse/installation.json') : '',
     '/etc/tricurse/installations.json',
     getenv('HOME') ? (getenv('HOME') . '/.local/share/tricurse/installations.json') : ''
 ]);
@@ -18,7 +20,9 @@ foreach ($registry_files as $rf) {
     if (file_exists($rf)) {
         $data = @json_decode(@file_get_contents($rf), true);
         if (is_array($data)) {
-            foreach ($data as $item) {
+            $items = isset($data['domain']) ? [$data] : $data;
+            foreach ($items as $item) {
+                if (!is_array($item)) continue;
                 $d = strtolower(trim(preg_replace('/:[0-9]+$/', '', $item['domain'] ?? '')));
                 if ($d === '' || filter_var($d, FILTER_VALIDATE_IP) || preg_match('/^[0-9\.\:]+$/', $d) || $d === 'localhost') continue;
                 $key = $d . '::' . ($item['webroot'] ?? '');

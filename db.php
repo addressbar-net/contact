@@ -564,6 +564,8 @@ if (!function_exists('get_main_contact_point_url')) {
 
         // 3. Scan server installation registry for the active Main Recipient Point
         $regFiles = [
+            '/etc/tricurse/installation.json',
+            (getenv('HOME') ?: '') . '/.local/share/tricurse/installation.json',
             '/etc/tricurse/installations.json',
             (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
         ];
@@ -571,7 +573,9 @@ if (!function_exists('get_main_contact_point_url')) {
             if ($rf !== '' && file_exists($rf)) {
                 $data = @json_decode(@file_get_contents($rf), true);
                 if (is_array($data)) {
-                    foreach ($data as $item) {
+                    $items = isset($data['domain']) ? [$data] : $data;
+                    foreach ($items as $item) {
+                        if (!is_array($item)) continue;
                         if (($item['role'] ?? '') === 'main' && !empty($item['domain'])) {
                             return "https://" . rtrim($item['domain'], '/') . "/hotletter";
                         }
@@ -685,10 +689,99 @@ if (!function_exists('parse_recipient_destination')) {
     }
 }
 
+if (!function_exists('get_installation_config')) {
+    /**
+     * Load the single-server installation configuration from installation.json
+     * (falling back to legacy installations.json if needed).
+     */
+    function get_installation_config() {
+        $candidates = array_filter([
+            '/etc/tricurse/installation.json',
+            getenv('HOME') ? (getenv('HOME') . '/.local/share/tricurse/installation.json') : '',
+            '/etc/tricurse/installations.json',
+            getenv('HOME') ? (getenv('HOME') . '/.local/share/tricurse/installations.json') : ''
+        ]);
+        foreach ($candidates as $cf) {
+            if (file_exists($cf) && is_readable($cf)) {
+                $d = @json_decode(@file_get_contents($cf), true);
+                if (is_array($d)) {
+                    if (isset($d['domain'])) {
+                        return $d;
+                    }
+                    $first = reset($d);
+                    if (is_array($first) && isset($first['domain'])) {
+                        return $first;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+}
+
+if (!function_exists('detect_client_folder_from_path')) {
+    /**
+     * Determine which client folder is being accessed based on the location of index.php
+     * on disk / URL path (matching installation.json client_directories or docroot).
+     * Returns '' when accessed from the main host webroot.
+     */
+    function detect_client_folder_from_path($script_dir = null) {
+        $dir = $script_dir ?: __DIR__;
+        $real_dir = rtrim(str_replace('\\', '/', realpath($dir) ?: $dir), '/');
+
+        $inst = get_installation_config();
+        if (is_array($inst)) {
+            $client_dirs = $inst['client_directories'] ?? [];
+            if (is_array($client_dirs)) {
+                foreach ($client_dirs as $c_user => $c_path) {
+                    $c_real = rtrim(str_replace('\\', '/', realpath((string)$c_path) ?: (string)$c_path), '/');
+                    if ($c_real !== '' && ($real_dir === $c_real || strpos($real_dir, $c_real . '/') === 0)) {
+                        return strtolower(trim((string)$c_user));
+                    }
+                }
+            }
+
+            $main_webroot = rtrim(str_replace('\\', '/', realpath($inst['webroot'] ?? '') ?: ($inst['webroot'] ?? '')), '/');
+            if ($main_webroot !== '' && $real_dir === $main_webroot) {
+                return '';
+            }
+
+            $docroot = rtrim(str_replace('\\', '/', realpath($inst['docroot'] ?? '') ?: ($inst['docroot'] ?? '')), '/');
+            if ($docroot !== '' && strpos($real_dir, $docroot . '/') === 0) {
+                $rel = trim(substr($real_dir, strlen($docroot)), '/');
+                $parts = array_values(array_filter(explode('/', $rel), function($s) { return $s !== ''; }));
+                if (!empty($parts)) {
+                    $first = strtolower($parts[0]);
+                    if ($first !== 'hotletter' && $first !== 'contact') {
+                        return $first;
+                    }
+                }
+            }
+        }
+
+        // Fallback: inspect URL script path (e.g. /jason/hotletter/index.php)
+        if (!empty($_SERVER['SCRIPT_NAME'])) {
+            $sn_dir = trim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'])), '/');
+            $parts = array_values(array_filter(explode('/', $sn_dir), function($s) { return $s !== ''; }));
+            if (count($parts) >= 2) {
+                $last = strtolower(end($parts));
+                if ($last === 'hotletter' || $last === 'contact') {
+                    $candidate = strtolower($parts[count($parts) - 2]);
+                    if ($candidate !== '' && $candidate !== 'hotletter' && $candidate !== 'contact') {
+                        return $candidate;
+                    }
+                }
+            }
+        }
+
+        return '';
+    }
+}
+
 if (!function_exists('get_domain_recipient_folders')) {
     /**
      * Retrieve all recipient folders (usernames) associated with a given domain or server.
-     * Combines registered users under the domain and distinct recipient_user values in incoming_messages.
+     * Combines installation.json client_directories, registered users, and incoming_messages.
      */
     function get_domain_recipient_folders($pdo = null, $domain = null) {
         $pdo = $pdo ?: (function_exists('get_db') ? get_db() : ($GLOBALS['pdo'] ?? null));
@@ -698,6 +791,17 @@ if (!function_exists('get_domain_recipient_folders')) {
         $base_host = strtolower(trim(preg_replace('/:[0-9]+$/', '', $dom)));
 
         $folders = [];
+
+        // 0. Registered client_directories from installation.json
+        $inst = get_installation_config();
+        if (is_array($inst) && !empty($inst['client_directories']) && is_array($inst['client_directories'])) {
+            foreach (array_keys($inst['client_directories']) as $c_user) {
+                $u_clean = strtolower(trim((string)$c_user));
+                if ($u_clean !== '' && $u_clean !== 'admin' && !in_array($u_clean, $folders, true)) {
+                    $folders[] = $u_clean;
+                }
+            }
+        }
 
         // 1. Registered users for this domain
         try {
@@ -1720,8 +1824,10 @@ if (!function_exists('get_current_domain')) {
             }
         }
 
-        // 6. Check installations registry (/etc/tricurse/installations.json)
+        // 6. Check installation registry (/etc/tricurse/installation.json)
         $reg_files = [
+            '/etc/tricurse/installation.json',
+            (getenv('HOME') ?: '') . '/.local/share/tricurse/installation.json',
             '/etc/tricurse/installations.json',
             (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
         ];
@@ -1729,26 +1835,35 @@ if (!function_exists('get_current_domain')) {
             if ($rf !== '' && file_exists($rf) && is_readable($rf)) {
                 $data = @json_decode(@file_get_contents($rf), true);
                 if (is_array($data) && !empty($data)) {
+                    $items = isset($data['domain']) ? [$data] : $data;
                     $cwd = getcwd();
-                    // Match current working directory or script directory against webroot
-                    foreach ($data as $inst) {
+                    // Match current working directory or script directory against webroot or client_directories
+                    foreach ($items as $inst) {
+                        if (!is_array($inst)) continue;
                         if (!empty($inst['domain'])) {
                             $wr = $inst['webroot'] ?? '';
                             if (($cwd && $wr && strpos($cwd, $wr) === 0) || ($wr && defined('__DIR__') && strpos(__DIR__, $wr) === 0)) {
                                 return strtolower(trim($inst['domain']));
                             }
+                            if (!empty($inst['client_directories']) && is_array($inst['client_directories'])) {
+                                foreach ($inst['client_directories'] as $cDir) {
+                                    if ($cDir && (($cwd && strpos($cwd, $cDir) === 0) || (defined('__DIR__') && strpos(__DIR__, $cDir) === 0))) {
+                                        return strtolower(trim($inst['domain']));
+                                    }
+                                }
+                            }
                         }
                     }
                     // Match main contact point role
-                    foreach ($data as $inst) {
-                        if (!empty($inst['domain']) && ($inst['role'] ?? '') === 'main') {
+                    foreach ($items as $inst) {
+                        if (is_array($inst) && !empty($inst['domain']) && ($inst['role'] ?? '') === 'main') {
                             return strtolower(trim($inst['domain']));
                         }
                     }
                     // If only one installation is registered
-                    if (count($data) === 1) {
-                        $first = reset($data);
-                        if (!empty($first['domain'])) {
+                    if (count($items) === 1) {
+                        $first = reset($items);
+                        if (is_array($first) && !empty($first['domain'])) {
                             return strtolower(trim($first['domain']));
                         }
                     }
@@ -4012,13 +4127,20 @@ if (!function_exists('get_client_name')) {
             if (!empty($client_name)) return trim($client_name);
         }
 
-        // 5. Check installations.json for this exact domain/subdomain
-        $reg_files = ['/etc/tricurse/installations.json', (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'];
+        // 5. Check installation.json for this exact domain/subdomain
+        $reg_files = [
+            '/etc/tricurse/installation.json',
+            (getenv('HOME') ?: '') . '/.local/share/tricurse/installation.json',
+            '/etc/tricurse/installations.json',
+            (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
+        ];
         foreach ($reg_files as $rf) {
             if (file_exists($rf)) {
                 $data = @json_decode(@file_get_contents($rf), true);
                 if (is_array($data)) {
-                    foreach ($data as $item) {
+                    $items = isset($data['domain']) ? [$data] : $data;
+                    foreach ($items as $item) {
+                        if (!is_array($item)) continue;
                         $idom = strtolower(trim(preg_replace('/:[0-9]+$/', '', $item['domain'] ?? '')));
                         if ($idom === $dom && !empty($item['client_name'])) {
                             return trim($item['client_name']);
@@ -4083,18 +4205,32 @@ if (!function_exists('set_client_name')) {
             }
         }
 
-        // 5. Update installations.json for this exact domain
-        $reg_files = ['/etc/tricurse/installations.json', (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'];
+        // 5. Update installation.json for this exact domain
+        $reg_files = [
+            '/etc/tricurse/installation.json',
+            (getenv('HOME') ?: '') . '/.local/share/tricurse/installation.json',
+            '/etc/tricurse/installations.json',
+            (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
+        ];
         foreach ($reg_files as $rf) {
             if (file_exists($rf) && is_writable($rf)) {
                 $data = @json_decode(@file_get_contents($rf), true);
                 if (is_array($data)) {
                     $changed = false;
-                    foreach ($data as &$item) {
-                        $idom = strtolower(trim(preg_replace('/:[0-9]+$/', '', $item['domain'] ?? '')));
+                    if (isset($data['domain'])) {
+                        $idom = strtolower(trim(preg_replace('/:[0-9]+$/', '', $data['domain'] ?? '')));
                         if ($idom === $dom) {
-                            $item['client_name'] = $name;
+                            $data['client_name'] = $name;
                             $changed = true;
+                        }
+                    } else {
+                        foreach ($data as &$item) {
+                            if (!is_array($item)) continue;
+                            $idom = strtolower(trim(preg_replace('/:[0-9]+$/', '', $item['domain'] ?? '')));
+                            if ($idom === $dom) {
+                                $item['client_name'] = $name;
+                                $changed = true;
+                            }
                         }
                     }
                     if ($changed) {

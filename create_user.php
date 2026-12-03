@@ -71,6 +71,7 @@ $host = 'SQLite';
 $cli_domain = '';
 $cli_user = '';
 $cli_pass = '';
+$cli_folder_dir = '';
 $non_interactive = false;
 
 $args = array_slice($argv, 1);
@@ -80,19 +81,19 @@ for ($i = 0; $i < count($args); $i++) {
     $a = $args[$i];
     if ($a === '-h' || $a === '--help') {
         echo "Usage: " . basename($argv[0]) . " [OPTIONS] [username] [password]\n\n";
-        echo "Creates a new user in the 'users' table using PHP.\n";
-        echo "Uses the exact same PASSWORD_BCRYPT algorithm and db.php connection as auth.php.\n\n";
+        echo "Creates a new client user in 'users', deploys their folder's hotletter/index.php,\n";
+        echo "and records the client directory in /etc/tricurse/installation.json.\n\n";
         echo "Options:\n";
         echo "  -D, --domain <domain>       Target domain name (default: current host domain)\n";
-        echo "  -u, --user <username>       Username for the new account (required)\n";
-        echo "  -p, --password <password>   Password for the new account\n";
+        echo "  -u, --user <username>       Username for the new client account (required)\n";
+        echo "  -p, --password <password>   Password for the new client account\n";
+        echo "  -f, --folder <path>         Client folder path (default: <docroot>/<username>/hotletter)\n";
         echo "  -d, --database <dbname>     Target database name (default: {$db})\n";
         echo "  -y, --non-interactive       Run without interactive prompts\n";
         echo "  -h, --help                  Show this help message\n\n";
         echo "Examples:\n";
-        echo "  " . basename($argv[0]) . " -u jdoe -p \"SecurePass123!\" -y\n";
-        echo "  " . basename($argv[0]) . " -d accounts -u jdoe -p \"SecurePass123!\" -y\n";
-        echo "  " . basename($argv[0]) . " operator \"OpSecret456!\"\n";
+        echo "  " . basename($argv[0]) . " -u jason -p \"SecurePass123!\" -y\n";
+        echo "  " . basename($argv[0]) . " -D novy.band -u jason -f /var/www/novy.band/jason/hotletter -p \"SecurePass123!\" -y\n";
         exit(0);
     } elseif ($a === '-D' || $a === '--domain') {
         $cli_domain = strtolower(trim($args[++$i] ?? ''));
@@ -100,6 +101,8 @@ for ($i = 0; $i < count($args); $i++) {
         $cli_user = $args[++$i] ?? '';
     } elseif ($a === '-p' || $a === '--password' || $a === '--pass') {
         $cli_pass = $args[++$i] ?? '';
+    } elseif ($a === '-f' || $a === '--folder' || $a === '--dir') {
+        $cli_folder_dir = trim($args[++$i] ?? '');
     } elseif ($a === '-d' || $a === '--database' || $a === '--dbname') {
         $custom_db = $args[++$i] ?? '';
         if ($custom_db !== '') {
@@ -178,21 +181,15 @@ if (!preg_match('/^[a-zA-Z0-9_.-]+$/', $new_user)) {
     exit(1);
 }
 
-// Check if the domain's sovereign user already exists
-$stmt = $pdo->prepare("SELECT id, username FROM users WHERE domain = ? ORDER BY id ASC LIMIT 1");
-$stmt->execute([$target_domain]);
+// Check if this specific client user already exists for this domain
+$user_lower = strtolower(trim($new_user));
+$stmt = $pdo->prepare("SELECT id, username FROM users WHERE LOWER(username) = ? AND (LOWER(domain) = ? OR domain IS NULL OR domain = '') ORDER BY id ASC LIMIT 1");
+$stmt->execute([$user_lower, $target_domain]);
 $existing = $stmt ? $stmt->fetch() : null;
 
-if (!$existing) {
-    // Check for legacy unassigned user with NULL or empty domain
-    $stmt = $pdo->prepare("SELECT id, username FROM users WHERE (domain IS NULL OR domain = '') ORDER BY id ASC LIMIT 1");
-    $stmt->execute();
-    $existing = $stmt ? $stmt->fetch() : null;
-}
-
 if ($existing && !$non_interactive) {
-    echo "Notice: Domain user '{$existing['username']}' already exists for domain '{$target_domain}' (1 user per domain).\n";
-    echo "Would you like to update the domain user to '{$new_user}' with a new password? [Y/n]: ";
+    echo "Notice: Client user '{$existing['username']}' already exists for domain '{$target_domain}'.\n";
+    echo "Would you like to update '{$new_user}' with a new password and refresh their folder? [Y/n]: ";
     $ans = trim(fgets(STDIN));
     if ($ans !== '' && strtolower($ans[0]) !== 'y') {
         echo "Operation cancelled.\n";
@@ -263,6 +260,99 @@ if (!password_verify($new_pass, $saved_hash)) {
     exit(1);
 }
 
+// Deploy identical index.php & app files into the client's website folder and update installation.json
+$reg_candidates = array_filter([
+    '/etc/tricurse/installation.json',
+    getenv('HOME') ? (getenv('HOME') . '/.local/share/tricurse/installation.json') : ''
+]);
+$reg_file = '';
+$inst_data = [];
+foreach ($reg_candidates as $rc) {
+    if (file_exists($rc)) {
+        $decoded = @json_decode(@file_get_contents($rc), true);
+        if (is_array($decoded) && isset($decoded['domain'])) {
+            $reg_file = $rc;
+            $inst_data = $decoded;
+            break;
+        }
+    }
+}
+if ($reg_file === '') {
+    $reg_file = is_writable('/etc/tricurse') || (function_exists('posix_geteuid') && posix_geteuid() === 0)
+        ? '/etc/tricurse/installation.json'
+        : ((getenv('HOME') ?: '/tmp') . '/.local/share/tricurse/installation.json');
+}
+
+$main_webroot = rtrim($inst_data['webroot'] ?? ($webroot ?? dirname($db_file)), '/');
+$docroot = rtrim($inst_data['docroot'] ?? dirname($main_webroot), '/');
+if ($cli_folder_dir !== '') {
+    $client_webroot = rtrim($cli_folder_dir, '/');
+    if (basename($client_webroot) !== 'hotletter' && basename($client_webroot) !== 'contact') {
+        $client_webroot .= '/hotletter';
+    }
+} else {
+    $client_webroot = $docroot . '/' . $user_lower . '/hotletter';
+}
+
+$app_src_dir = is_dir($main_webroot) && file_exists($main_webroot . '/index.php') ? $main_webroot : dirname($db_file);
+$deployed_folder = false;
+if (!is_dir($client_webroot)) {
+    @mkdir($client_webroot, 0755, true);
+}
+if (is_dir($client_webroot)) {
+    $app_files = ['index.php', 'db.php', 'auth.php', 'signup.html', 'sw.js', 'icon-192.png'];
+    foreach ($app_files as $af) {
+        $src_p = $app_src_dir . '/' . $af;
+        $dst_p = $client_webroot . '/' . $af;
+        if (file_exists($src_p) && $src_p !== $dst_p) {
+            @copy($src_p, $dst_p);
+        }
+    }
+    $m_dir = $inst_data['messages_dir'] ?? ($messages_dir ?? dirname($db));
+    $s_path = $inst_data['db_path'] ?? $db;
+    $s_role = $inst_data['role'] ?? ($server_role ?? 'main');
+    $s_sub = $inst_data['subscribed_to'] ?? ($subscribed_to ?? '');
+    $db_cfg = "<?php\n// addr.bar Database & Persistent Message Storage Configuration\n\$messages_dir = " . var_export($m_dir, true) . ";\n\$data_dir     = " . var_export($m_dir, true) . ";\n\$sqlite_path  = " . var_export($s_path, true) . ";\n\$db_path      = \$sqlite_path;\n\$server_role  = " . var_export($s_role, true) . ";\n\$subscribed_to = " . var_export($s_sub, true) . ";\n";
+    @file_put_contents($client_webroot . '/db_config.php', $db_cfg);
+    @chmod($client_webroot, 0755);
+    foreach (glob($client_webroot . '/*.{php,html}', GLOB_BRACE) ?: [] as $pf) {
+        @chmod($pf, 0644);
+    }
+    if (function_exists('posix_geteuid') && posix_geteuid() === 0 && function_exists('posix_getpwnam')) {
+        $www = posix_getpwnam('www-data') ?: posix_getpwnam('nginx');
+        if ($www) {
+            @chown($client_webroot, $www['uid']);
+            @chgrp($client_webroot, $www['gid']);
+            foreach (glob($client_webroot . '/*') ?: [] as $f) {
+                @chown($f, $www['uid']);
+                @chgrp($f, $www['gid']);
+            }
+        }
+    }
+    $deployed_folder = file_exists($client_webroot . '/index.php');
+}
+
+// Record client directory in installation.json
+$reg_dir = dirname($reg_file);
+if (!is_dir($reg_dir)) @mkdir($reg_dir, 0755, true);
+if (!isset($inst_data['domain'])) {
+    $inst_data['domain'] = $target_domain;
+    $inst_data['docroot'] = $docroot;
+    $inst_data['webroot'] = $main_webroot;
+    $inst_data['messages_dir'] = $inst_data['messages_dir'] ?? dirname($db);
+    $inst_data['db_path'] = $db;
+}
+if (!isset($inst_data['client_directories']) || !is_array($inst_data['client_directories'])) {
+    $inst_data['client_directories'] = [];
+}
+$inst_data['client_directories'][$user_lower] = $client_webroot;
+$inst_data['updated_at'] = date('c');
+@file_put_contents($reg_file, json_encode($inst_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+
+if (is_executable('/usr/local/bin/html_backup') && is_dir('/tmp/html')) {
+    @exec('/usr/local/bin/html_backup >/dev/null 2>&1');
+}
+
 echo "\n==================================================================\n";
 echo "    USER CREATION COMPLETE!\n";
 echo "==================================================================\n";
@@ -271,7 +361,12 @@ echo "✓ User ID:            {$new_id}\n";
 echo "✓ Encryption Method:  PASSWORD_BCRYPT (Identical to auth.php & signup.html)\n";
 echo "✓ Session Token:      Generated ({$session_token})\n";
 echo "✓ Hash Verification:  PASSED (password_verify matched stored hash)\n";
-echo "\nThe new user can now sign in to the website form immediately:\n";
+if ($deployed_folder) {
+    echo "✓ Client Folder:      {$client_webroot}\n";
+    echo "✓ Registry Updated:   {$reg_file}\n";
+}
+echo "\nThe new user can now sign in at:\n";
+echo "  - URL:      https://{$target_domain}/{$user_lower}/hotletter/\n";
 echo "  - Username: {$new_user}\n";
 echo "  - Password: [SET SECURELY]\n";
 echo "==================================================================\n";

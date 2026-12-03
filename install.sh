@@ -329,17 +329,28 @@ if [ "$UPDATE_ALL" = true ]; then
         fi
     fi
 
-    # 2. Gather all registered client installations
+    # 2. Gather registered installation (and any legacy installations.json entries)
     INSTALLS_JSON="$(php -r '
-        $files = ["/etc/tricurse/installations.json", getenv("HOME") . "/.local/share/tricurse/installations.json"];
+        $files = [
+            "/etc/tricurse/installation.json",
+            getenv("HOME") . "/.local/share/tricurse/installation.json",
+            "/etc/tricurse/installations.json",
+            getenv("HOME") . "/.local/share/tricurse/installations.json"
+        ];
         $list = [];
         foreach ($files as $f) {
             if (file_exists($f)) {
                 $d = @json_decode(@file_get_contents($f), true);
                 if (is_array($d)) {
-                    foreach ($d as $item) {
-                        $k = strtolower($item["domain"] ?? "") . "::" . ($item["webroot"] ?? "");
-                        $list[$k] = $item;
+                    if (isset($d["domain"])) {
+                        $k = strtolower($d["domain"] ?? "") . "::" . ($d["webroot"] ?? "");
+                        $list[$k] = $d;
+                    } else {
+                        foreach ($d as $item) {
+                            if (!is_array($item)) continue;
+                            $k = strtolower($item["domain"] ?? "") . "::" . ($item["webroot"] ?? "");
+                            $list[$k] = $item;
+                        }
                     }
                 }
             }
@@ -373,8 +384,8 @@ if [ "$UPDATE_ALL" = true ]; then
     INST_COUNT="$(echo "$INSTALLS_JSON" | php -r '$d = json_decode(stream_get_contents(STDIN), true); echo is_array($d) ? count($d) : 0;')"
 
     if [ "$INST_COUNT" -eq 0 ]; then
-        echo -e "${YELLOW}Notice: No client installations currently registered in /etc/tricurse/installations.json.${RESET}"
-        echo "Installations are recorded automatically when deploying via sudo ./install.sh."
+        echo -e "${YELLOW}Notice: No installation currently registered in /etc/tricurse/installation.json.${RESET}"
+        echo "The installation is recorded automatically when deploying via sudo ./install.sh."
         exit 0
     fi
 
@@ -661,6 +672,37 @@ if [ "$UPDATE_ALL" = true ]; then
                 @chmod($pf, 0644);
             }
 
+            // Also update all client folder webroots registered in client_directories
+            $clientDirs = $inst["client_directories"] ?? [];
+            if (is_array($clientDirs) && !empty($clientDirs)) {
+                foreach ($clientDirs as $cUser => $cDir) {
+                    $cDir = rtrim((string)$cDir, "/");
+                    if ($cDir === "" || $cDir === rtrim($webroot, "/") || !is_dir($cDir)) continue;
+                    echo "  -> Updating client folder \033[36m{$cUser}\033[0m ({$cDir})...\n";
+                    foreach ($webFiles as $f) {
+                        $src = $appSrc . "/" . $f;
+                        $dst = $cDir . "/" . $f;
+                        if (file_exists($src)) {
+                            @copy($src, $dst);
+                        }
+                    }
+                    foreach ($purgeFiles as $pf) {
+                        $tgt = $cDir . "/" . $pf;
+                        if (file_exists($tgt)) @unlink($tgt);
+                    }
+                    if ($messagesDir && $dbPath) {
+                        $role = $inst["role"] ?? "main";
+                        $subTo = $inst["subscribed_to"] ?? "";
+                        $dbConfigContent = "<?php\n// addr.bar Database & Persistent Message Storage Configuration\n\$messages_dir = " . var_export($messagesDir, true) . ";\n\$data_dir     = " . var_export($messagesDir, true) . ";\n\$sqlite_path  = " . var_export($dbPath, true) . ";\n\$db_path      = \$sqlite_path;\n\$server_role  = " . var_export($role, true) . ";\n\$subscribed_to = " . var_export($subTo, true) . ";\n";
+                        @file_put_contents($cDir . "/db_config.php", $dbConfigContent);
+                    }
+                    @chmod($cDir, 0755);
+                    foreach (glob($cDir . "/*.{php,html}", GLOB_BRACE) ?: [] as $pf) {
+                        @chmod($pf, 0644);
+                    }
+                }
+            }
+
             echo "  ✓ Successfully updated application assets in {$webroot}\n\n";
         }
     '
@@ -840,6 +882,9 @@ EXISTING_REG_DIR="$(DOMAIN="$DOMAIN" WEBROOT="$WEBROOT" php -r '
         if (is_dir($userConf)) $confDir = $userConf;
     }
     $regFiles = [
+        $confDir . "/installation.json",
+        "/etc/tricurse/installation.json",
+        getenv("HOME") . "/.local/share/tricurse/installation.json",
         $confDir . "/installations.json",
         "/etc/tricurse/installations.json",
         getenv("HOME") . "/.local/share/tricurse/installations.json"
@@ -848,7 +893,9 @@ EXISTING_REG_DIR="$(DOMAIN="$DOMAIN" WEBROOT="$WEBROOT" php -r '
         if (file_exists($rf)) {
             $data = @json_decode(@file_get_contents($rf), true);
             if (is_array($data)) {
-                foreach ($data as $item) {
+                $items = isset($data["domain"]) ? [$data] : $data;
+                foreach ($items as $item) {
+                    if (!is_array($item)) continue;
                     $itemDom = strtolower(trim($item["domain"] ?? ""));
                     $itemWb = !empty($item["webroot"]) ? (realpath($item["webroot"]) ?: $item["webroot"]) : "";
                     if ($itemDom === $dom && $itemWb !== "" && $itemWb !== $wb) {
@@ -908,6 +955,9 @@ DETECTED_MAIN="$(php -r '
         if (is_dir($userConf)) $confDir = $userConf;
     }
     $regFiles = [
+        $confDir . "/installation.json",
+        "/etc/tricurse/installation.json",
+        getenv("HOME") . "/.local/share/tricurse/installation.json",
         $confDir . "/installations.json",
         "/etc/tricurse/installations.json",
         getenv("HOME") . "/.local/share/tricurse/installations.json"
@@ -916,7 +966,9 @@ DETECTED_MAIN="$(php -r '
         if (file_exists($rf)) {
             $data = @json_decode(@file_get_contents($rf), true);
             if (is_array($data)) {
-                foreach ($data as $item) {
+                $items = isset($data["domain"]) ? [$data] : $data;
+                foreach ($items as $item) {
+                    if (!is_array($item)) continue;
                     if (($item["role"] ?? "") === "main" && !empty($item["domain"])) {
                         echo $item["domain"];
                         exit;
@@ -1453,36 +1505,41 @@ EOF
         chmod 644 /etc/tricurse/contact.conf 2>/dev/null || true
     fi
 
-    # 4. Record installation in installations.json registry
+    # 4. Record installation in installation.json registry (single installation per server)
     REG_DIR="/etc/tricurse"
     [ "$IS_ROOT" = false ] && [ ! -w /etc ] && REG_DIR="${HOME}/.local/share/tricurse"
     mkdir -p "$REG_DIR"
-    REG_FILE="${REG_DIR}/installations.json"
+    REG_FILE="${REG_DIR}/installation.json"
     
-    DOMAIN="$DOMAIN" WEBROOT="$WEBROOT" MESSAGES_DIR="$MESSAGES_DIR" DB_PATH="$DB_PATH" ROLE="$ROLE" SUBSCRIBE_TO="$SUBSCRIBE_TO" CLIENT_NAME="$CLIENT_NAME" REG_FILE="$REG_FILE" php -r '
+    DOMAIN="$DOMAIN" DOCROOT="${DETECTED_DOCROOT:-$(dirname "$WEBROOT")}" WEBROOT="$WEBROOT" MESSAGES_DIR="$MESSAGES_DIR" DB_PATH="$DB_PATH" ROLE="$ROLE" SUBSCRIBE_TO="$SUBSCRIBE_TO" CLIENT_NAME="$CLIENT_NAME" REG_FILE="$REG_FILE" php -r '
         $file = getenv("REG_FILE");
-        $data = [];
+        $existing = [];
         if (file_exists($file)) {
             $decoded = json_decode(@file_get_contents($file), true);
-            if (is_array($decoded)) $data = $decoded;
+            if (is_array($decoded) && isset($decoded["domain"])) {
+                $existing = $decoded;
+            }
         }
         $domain = getenv("DOMAIN") ?: "localhost";
         $webroot = getenv("WEBROOT") ?: "";
+        $docroot = rtrim(getenv("DOCROOT") ?: dirname($webroot), "/");
+        $clientDirs = (isset($existing["client_directories"]) && is_array($existing["client_directories"])) ? $existing["client_directories"] : new stdClass();
         $entry = [
-            "domain"        => $domain,
-            "client_name"   => getenv("CLIENT_NAME") ?: "",
-            "webroot"       => $webroot,
-            "messages_dir"  => getenv("MESSAGES_DIR") ?: "",
-            "db_path"       => getenv("DB_PATH") ?: "",
-            "role"          => getenv("ROLE") ?: "main",
-            "subscribed_to" => getenv("SUBSCRIBE_TO") ?: "",
-            "config_file"   => "/etc/tricurse/{$domain}/contact.conf",
-            "installed_at"  => date("c"),
-            "installed_by"  => getenv("USER") ?: "root"
+            "domain"             => $domain,
+            "client_name"        => getenv("CLIENT_NAME") ?: "",
+            "docroot"            => $docroot,
+            "webroot"            => $webroot,
+            "messages_dir"       => getenv("MESSAGES_DIR") ?: "",
+            "db_path"            => getenv("DB_PATH") ?: "",
+            "role"               => getenv("ROLE") ?: "main",
+            "subscribed_to"      => getenv("SUBSCRIBE_TO") ?: "",
+            "config_file"        => "/etc/tricurse/{$domain}/contact.conf",
+            "client_directories" => $clientDirs,
+            "installed_at"       => $existing["installed_at"] ?? date("c"),
+            "updated_at"         => date("c"),
+            "installed_by"       => getenv("USER") ?: "root"
         ];
-        $key = strtolower($domain) . "::" . $webroot;
-        $data[$key] = $entry;
-        file_put_contents($file, json_encode(array_values($data), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        file_put_contents($file, json_encode($entry, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
     '
     chmod 644 "$REG_FILE" 2>/dev/null || true
 

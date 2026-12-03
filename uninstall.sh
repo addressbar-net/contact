@@ -220,21 +220,30 @@ BIN_DIRS=(
 # DISCOVERY: Parse registry files and configuration directories
 # ------------------------------------------------------------------------------
 REG_FILES=(
+    "/etc/tricurse/installation.json"
+    "${HOME}/.local/share/tricurse/installation.json"
     "/etc/tricurse/installations.json"
     "${HOME}/.local/share/tricurse/installations.json"
 )
 
-# Read all installations using PHP if available
+# Read installation(s) using PHP if available
 DISCOVERED_JSON="[]"
 if command -v php >/dev/null 2>&1; then
     DISCOVERED_JSON="$(php -r '
         $installs = [];
-        $reg_files = ["/etc/tricurse/installations.json", (getenv("HOME") ?: "") . "/.local/share/tricurse/installations.json"];
+        $reg_files = [
+            "/etc/tricurse/installation.json",
+            (getenv("HOME") ?: "") . "/.local/share/tricurse/installation.json",
+            "/etc/tricurse/installations.json",
+            (getenv("HOME") ?: "") . "/.local/share/tricurse/installations.json"
+        ];
         foreach ($reg_files as $rf) {
             if ($rf !== "" && file_exists($rf)) {
                 $d = @json_decode(@file_get_contents($rf), true);
                 if (is_array($d)) {
-                    foreach ($d as $item) {
+                    $items = isset($d["domain"]) ? [$d] : $d;
+                    foreach ($items as $item) {
+                        if (!is_array($item)) continue;
                         $dom = strtolower(trim(preg_replace("#^https?://#i", "", $item["domain"] ?? "")));
                         $dom = preg_replace("#/.*$#", "", $dom);
                         if ($dom === "") continue;
@@ -393,6 +402,11 @@ if [ -n "$TARGET_DOMAIN" ]; then
             foreach ($list as $inst) {
                 if (strtolower($inst["domain"] ?? "") === $target) {
                     if (!empty($inst["webroot"])) echo "WEBROOT:" . $inst["webroot"] . "\n";
+                    if (!empty($inst["client_directories"]) && is_array($inst["client_directories"])) {
+                        foreach ($inst["client_directories"] as $cDir) {
+                            if (!empty($cDir)) echo "WEBROOT:" . $cDir . "\n";
+                        }
+                    }
                     if (!empty($inst["messages_dir"])) echo "MSGDIR:" . $inst["messages_dir"] . "\n";
                     if (!empty($inst["db_path"])) echo "MSGDIR:" . dirname($inst["db_path"]) . "\n";
                 }
@@ -536,14 +550,23 @@ if [ -n "$TARGET_DOMAIN" ]; then
                     $dom = getenv("TARGET_DOM");
                     $data = @json_decode(@file_get_contents($rf), true);
                     if (is_array($data)) {
-                        $new_data = [];
-                        foreach ($data as $item) {
-                            $idom = strtolower(trim(preg_replace("#^https?://#i", "", $item["domain"] ?? "")));
+                        if (isset($data["domain"])) {
+                            $idom = strtolower(trim(preg_replace("#^https?://#i", "", $data["domain"] ?? "")));
                             $idom = preg_replace("#/.*$#", "", $idom);
-                            if ($idom === $dom) continue;
-                            $new_data[] = $item;
+                            if ($idom === $dom) {
+                                @unlink($rf);
+                            }
+                        } else {
+                            $new_data = [];
+                            foreach ($data as $item) {
+                                if (!is_array($item)) continue;
+                                $idom = strtolower(trim(preg_replace("#^https?://#i", "", $item["domain"] ?? "")));
+                                $idom = preg_replace("#/.*$#", "", $idom);
+                                if ($idom === $dom) continue;
+                                $new_data[] = $item;
+                            }
+                            @file_put_contents($rf, json_encode($new_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
                         }
-                        @file_put_contents($rf, json_encode($new_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
                     }
                 ' 2>/dev/null || true
                 echo -e "  ${GREEN}✓ Removed registry entry for '${TARGET_DOMAIN}' from:${RESET} ${rf}"
@@ -673,8 +696,15 @@ for rf in "${REG_FILES[@]}"; do
                 $f = $argv[1];
                 $data = @json_decode(@file_get_contents($f), true);
                 if (is_array($data)) {
-                    foreach ($data as $item) {
+                    $items = isset($data["domain"]) ? [$data] : $data;
+                    foreach ($items as $item) {
+                        if (!is_array($item)) continue;
                         if (!empty($item["webroot"])) echo "WEBROOT:" . $item["webroot"] . "\n";
+                        if (!empty($item["client_directories"]) && is_array($item["client_directories"])) {
+                            foreach ($item["client_directories"] as $cDir) {
+                                if (!empty($cDir)) echo "WEBROOT:" . $cDir . "\n";
+                            }
+                        }
                         if (!empty($item["messages_dir"])) echo "MSGDIR:" . $item["messages_dir"] . "\n";
                         if (!empty($item["db_path"])) echo "MSGDIR:" . dirname($item["db_path"]) . "\n";
                     }
@@ -843,7 +873,8 @@ echo -e "\n${BOLD}==> Step 5: Cleaning package configurations & registries...${R
 
 if [ -d "/etc/tricurse" ]; then
     remove_path "/etc/tricurse/contact.conf" "configuration file"
-    remove_path "/etc/tricurse/installations.json" "installations registry"
+    remove_path "/etc/tricurse/installation.json" "installation registry"
+    remove_path "/etc/tricurse/installations.json" "legacy installations registry"
     remove_path "/etc/tricurse/server.json" "server config"
 
     for dconf in /etc/tricurse/*/contact.conf; do
@@ -857,7 +888,8 @@ if [ -d "/etc/tricurse" ]; then
 fi
 
 if [ -d "${HOME}/.local/share/tricurse" ]; then
-    remove_path "${HOME}/.local/share/tricurse/installations.json" "user installations registry"
+    remove_path "${HOME}/.local/share/tricurse/installation.json" "user installation registry"
+    remove_path "${HOME}/.local/share/tricurse/installations.json" "legacy user installations registry"
     remove_path "${HOME}/.local/share/tricurse/server.json" "user server config"
     remove_path "${HOME}/.local/share/tricurse/contact.conf" "user config"
     remove_dir_if_empty "${HOME}/.local/share/tricurse"

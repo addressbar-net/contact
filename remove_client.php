@@ -49,6 +49,8 @@ if (file_exists($db_helper)) {
 function get_all_installations() {
     $reg_files = array_filter([
         getenv('REG_FILE') ?: '',
+        '/etc/tricurse/installation.json',
+        (getenv('HOME') ?: '') . '/.local/share/tricurse/installation.json',
         '/etc/tricurse/installations.json',
         (getenv('HOME') ?: '') . '/.local/share/tricurse/installations.json'
     ]);
@@ -59,7 +61,9 @@ function get_all_installations() {
         if ($rf !== '' && file_exists($rf)) {
             $data = @json_decode(@file_get_contents($rf), true);
             if (is_array($data)) {
-                foreach ($data as $item) {
+                $items = isset($data['domain']) ? [$data] : $data;
+                foreach ($items as $item) {
+                    if (!is_array($item)) continue;
                     $d = normalize_domain($item['domain'] ?? '');
                     if ($d === '' || filter_var($d, FILTER_VALIDATE_IP) || preg_match('/^[0-9\.\:]+$/', $d) || $d === 'localhost') continue;
                     $wb = $item['webroot'] ?? '';
